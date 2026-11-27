@@ -1,0 +1,23 @@
+From: docs@example.com
+To: user@example.net
+Subject: Documents
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix-1"
+
+--mix-1
+Content-Type: text/plain; charset=utf-8
+
+См. вложения.
+--mix-1
+Content-Type: application/pdf
+Content-Disposition: attachment; filename*=UTF-8''%D0%94%D0%BE%D0%B3%D0%BE%D0%B2%D0%BE%D1%80.pdf
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJXN5bnRoZXRpYyB0ZXN0IGZpbGUK
+--mix-1
+Content-Type: image/png; name="logo.png"
+Content-Disposition: inline; filename="logo.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgpmYWtl
+--mix-1--

@@ -1,0 +1,652 @@
+//! Сборка MCP-сервера профиля: общая для `serve` и `call` (и TUI, если ему нужен сервер).
+//!
+//! При сборке не нужны ни сеть, ни учётные данные: ящик ([`ImapStoreProvider`]) подключается
+//! при первом вызове инструмента, политика ([`ApprovedPolicySource`]) читается из системного
+//! хранилища при каждом вызове. Профиля может не быть в `profiles.toml`, системное хранилище
+//! может быть недоступно — сервер всё равно стартует, а инструменты вернут ошибку с
+//! подсказкой открыть `mail-mcp ui`.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::bail;
+use async_trait::async_trait;
+use mail_api::MailError;
+use mail_api::account::{AccountConfig, AuthMethod};
+use mail_api::auth::ImapAuth;
+use mail_api::credentials::{
+    CredentialStore, KeyringCredentialStore, PasswordAuth, validate_profile_name,
+};
+use mail_api::imap::{ImapOptions, ImapStore};
+use mail_api::oauth::OAuthAuth;
+use mail_api::store::MailStore;
+use mail_mcp_core::journal::{FileJournal, Journal};
+use mail_mcp_core::jq::JqRunner;
+use mail_mcp_core::policy::Policy;
+use mail_mcp_core::policy_store::PolicySource;
+use mail_mcp_core::server::{MailServer, ServerConfig, StoreProvider, StoreSession};
+use mcp_kit::AccessRequest;
+use mcp_kit::approval::{self, ApprovalStore};
+
+use crate::approved::{self, LoadedValue};
+use crate::profiles::{MAX_JOURNAL_RETENTION_DAYS, Profile, ProfileRepo};
+
+/// Профиль, если не задан ни `--profile`, ни переменная окружения.
+pub const DEFAULT_PROFILE: &str = "default";
+/// Переменная окружения с профилем (`serve`, `call`, `connect`, `ui`).
+pub const PROFILE_ENV: &str = "MAIL_MCP_PROFILE";
+
+/// Чтение одобренной политики профиля.
+pub type PolicyLoader = Arc<dyn Fn(&str) -> LoadedValue<Policy> + Send + Sync>;
+/// Чтение одобренных настроек ящика профиля.
+pub type AccountLoader = Arc<dyn Fn(&str) -> anyhow::Result<Option<AccountConfig>> + Send + Sync>;
+
+/// Откуда сервер берёт секреты и одобренные значения. В тестах — хранилища в памяти.
+#[derive(Clone)]
+pub struct Sources {
+    pub credentials: Arc<dyn CredentialStore>,
+    pub policy: PolicyLoader,
+    pub account: AccountLoader,
+    pub imap: ImapOptions,
+    /// Где выполняются фильтры `jq`.
+    pub jq: JqRunner,
+}
+
+impl Sources {
+    /// Системное хранилище этой платформы; фильтры `jq` — в дочернем процессе этого
+    /// бинарника ([`crate::cli::jq_worker`]).
+    pub fn system() -> Self {
+        Self {
+            credentials: Arc::new(KeyringCredentialStore),
+            policy: Arc::new(approved::load_policy),
+            account: Arc::new(approved::load_account),
+            imap: ImapOptions::default(),
+            jq: crate::cli::jq_worker::current_runner(),
+        }
+    }
+}
+
+/// Всё, что нужно для запуска сервера профиля.
+pub struct Setup {
+    pub config: ServerConfig,
+    pub store: Arc<dyn StoreProvider>,
+    pub policy: Arc<dyn PolicySource>,
+    pub journal: Arc<dyn Journal>,
+    /// Предупреждения для stderr: профиля нет, политика не одобрена, права урезаны.
+    pub warnings: Vec<String>,
+}
+
+impl Setup {
+    /// Собирает сервер профиля `profile`. `allow_path` — флаги `--allow-path`: только
+    /// сужают каталоги профиля. `approvals` — одобренные права (macOS), `None` — платформа
+    /// без одобрения.
+    pub fn load(
+        profile: &str,
+        allow_path: &[PathBuf],
+        repo: &ProfileRepo,
+        approvals: Option<&dyn ApprovalStore>,
+        sources: &Sources,
+    ) -> anyhow::Result<Self> {
+        validate_profile_name(profile)?;
+        let mut warnings = Vec::new();
+
+        // Профиль в файле нужен только для каталогов `allow_path`, срока журнала и адреса в
+        // инструкциях: без него сервер стартует, а инструменты подскажут открыть `ui`.
+        let saved = match repo.get(profile) {
+            Ok(Some(saved)) => Some(saved),
+            Ok(None) => {
+                warnings.push(format!(
+                    "profile `{profile}` does not exist in {}; set it up with `mail-mcp ui`",
+                    repo.path().display()
+                ));
+                None
+            }
+            Err(err) => {
+                warnings.push(format!("{err:#}; running without the profile settings"));
+                None
+            }
+        };
+
+        let extra_dirs = resolve_dirs(
+            profile,
+            saved.as_ref(),
+            allow_path,
+            approvals,
+            &mut warnings,
+        )?;
+
+        // Одобренный ящик при старте нужен только для адреса в инструкциях; доверенные
+        // `authserv-id` берутся из одобренных настроек на каждом вызове
+        // (`ImapStoreProvider::session`). Если хранилище недоступно, ошибка подключения придёт
+        // при первом вызове инструмента.
+        let account = match (sources.account)(profile) {
+            Ok(account) => account,
+            Err(err) => {
+                warnings.push(format!("{err:#}"));
+                None
+            }
+        };
+        let mailbox = account
+            .as_ref()
+            .or(saved.as_ref().map(|saved| &saved.account))
+            .map(|account| account.username.clone())
+            .unwrap_or_default();
+
+        let policy = ApprovedPolicySource::new(profile, sources.policy.clone());
+        if let Some(warning) = policy.initial_warning() {
+            warnings.push(warning);
+        }
+
+        let journal = FileJournal::new(repo.journal_path(profile)?);
+        if let Some(saved) = &saved {
+            // Срок вне допустимого (0 стёр бы весь журнал) — журнал не чистится.
+            if (1..=MAX_JOURNAL_RETENTION_DAYS).contains(&saved.journal_retention_days) {
+                prune_journal(&journal, saved.journal_retention_days);
+            } else {
+                warnings.push(format!(
+                    "journal_retention_days = {} in profile `{profile}` is outside 1-{} days; the \
+                     journal is not pruned. Fix it with `mail-mcp ui`",
+                    saved.journal_retention_days, MAX_JOURNAL_RETENTION_DAYS
+                ));
+            }
+        }
+
+        let mut allowed_dirs = default_dirs();
+        for dir in extra_dirs {
+            if !allowed_dirs.contains(&dir) {
+                allowed_dirs.push(dir);
+            }
+        }
+        Ok(Self {
+            config: ServerConfig {
+                profile: profile.to_owned(),
+                mailbox,
+                allowed_dirs,
+                jq: sources.jq.clone(),
+                ..ServerConfig::default()
+            },
+            store: Arc::new(ImapStoreProvider::new(profile, sources)),
+            policy: Arc::new(policy),
+            journal: Arc::new(journal),
+            warnings,
+        })
+    }
+
+    pub fn server(self) -> MailServer {
+        MailServer::new(self.config, self.store, self.policy, self.journal)
+    }
+}
+
+/// Каталоги `allow_path` профиля: урезанные до одобренных (macOS) и суженные флагами.
+///
+/// Флаг сверх профиля — ошибка запуска (её просили явно). Испорченные каталоги профиля
+/// (относительный путь) запуск не останавливают: сервер работает без дополнительных
+/// каталогов и предупреждает.
+fn resolve_dirs(
+    profile: &str,
+    saved: Option<&Profile>,
+    allow_path: &[PathBuf],
+    approvals: Option<&dyn ApprovalStore>,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let configured = saved.map(Profile::access).unwrap_or_default();
+    let request = AccessRequest::from_flags(false, false, allow_path.to_vec());
+    match approval::resolve_with(approvals, profile, &configured, &request) {
+        Ok(resolved) => {
+            if let Some(warning) = resolved.verified.warning(approved::BIN, profile) {
+                warnings.push(warning);
+            }
+            Ok(resolved.access.allow_path)
+        }
+        Err(err) if !allow_path.is_empty() => bail!(
+            "{err}. --allow-path only narrows the directories of the profile; change them with \
+             `mail-mcp ui` (profile `{profile}`)"
+        ),
+        Err(err) => {
+            warnings.push(format!(
+                "the allowed directories of profile `{profile}` are invalid ({err}); saving \
+                 attachments is limited to the working and temporary directories"
+            ));
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Рабочий каталог (кроме корня и домашнего: это почти весь диск) и временный каталог.
+fn default_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let home = dirs::home_dir().map(|home| canonical(&home));
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd = canonical(&cwd);
+        if cwd.parent().is_some() && Some(&cwd) != home.as_ref() {
+            dirs.push(cwd);
+        }
+    }
+    let temp = canonical(&std::env::temp_dir());
+    if !dirs.contains(&temp) {
+        dirs.push(temp);
+    }
+    dirs
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Удаляет из журнала записи старше срока хранения профиля. Сбой — предупреждение в stderr:
+/// старые записи останутся до следующего запуска.
+fn prune_journal(journal: &FileJournal, retention_days: u32) {
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+    let before = now.saturating_sub(i64::from(retention_days) * 86_400);
+    if let Err(err) = journal.prune(before) {
+        tracing::warn!("failed to prune the journal: {err}");
+    }
+}
+
+/// Политика из системного хранилища, прочитанная заново при каждом вызове инструмента:
+/// правила, изменённые в `mail-mcp ui`, действуют без перезапуска сервера. Нет политики или
+/// её не прочитать — минимальная (не видно ничего), с предупреждением в stderr, когда оно
+/// появляется или меняется.
+pub struct ApprovedPolicySource {
+    profile: String,
+    load: PolicyLoader,
+    last_warning: Mutex<Option<String>>,
+}
+
+impl ApprovedPolicySource {
+    pub fn new(profile: &str, load: PolicyLoader) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            load,
+            last_warning: Mutex::new(None),
+        }
+    }
+
+    /// Читает политику при старте и возвращает предупреждение (для stderr), если она не
+    /// одобрена; повторно это же предупреждение не выводится.
+    fn initial_warning(&self) -> Option<String> {
+        let loaded = (self.load)(&self.profile);
+        self.remember(loaded.warning.clone());
+        loaded.warning
+    }
+
+    /// Запоминает предупреждение; `true`, если оно новое.
+    fn remember(&self, warning: Option<String>) -> bool {
+        let mut last = self
+            .last_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *last == warning {
+            return false;
+        }
+        *last = warning;
+        true
+    }
+}
+
+impl PolicySource for ApprovedPolicySource {
+    fn current(&self) -> Policy {
+        let loaded = (self.load)(&self.profile);
+        if self.remember(loaded.warning.clone())
+            && let Some(warning) = &loaded.warning
+        {
+            tracing::warn!("{warning}");
+        }
+        loaded.value
+    }
+}
+
+/// Ленивое подключение к ящику: настройки — одобренные (`mail-mcp.account`, а не
+/// `profiles.toml`), секреты — из системного хранилища при входе.
+///
+/// Одобренные настройки читаются при каждом вызове: если владелец поменял ящик в TUI,
+/// сервер переподключается к новому без перезапуска. Пока настройки те же, соединение одно.
+pub struct ImapStoreProvider {
+    profile: String,
+    credentials: Arc<dyn CredentialStore>,
+    account: AccountLoader,
+    options: ImapOptions,
+    cached: tokio::sync::Mutex<Option<(AccountConfig, Arc<dyn MailStore>)>>,
+}
+
+impl ImapStoreProvider {
+    pub fn new(profile: &str, sources: &Sources) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            credentials: sources.credentials.clone(),
+            account: sources.account.clone(),
+            options: sources.imap.clone(),
+            cached: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn approved_account(&self) -> Result<AccountConfig, MailError> {
+        let load = self.account.clone();
+        let profile = self.profile.clone();
+        // Keychain может ждать ответа пользователя: не держим поток рантайма.
+        let account = tokio::task::spawn_blocking(move || load(&profile))
+            .await
+            .map_err(|_| MailError::Credentials("the system keychain request failed".into()))?
+            .map_err(|err| MailError::Credentials(format!("{err:#}")))?;
+        account.ok_or_else(|| {
+            MailError::Config(format!(
+                "profile `{}` has no approved mailbox settings on this computer; set up the \
+                 mailbox with `mail-mcp ui`",
+                self.profile
+            ))
+        })
+    }
+}
+
+#[async_trait]
+impl StoreProvider for ImapStoreProvider {
+    async fn store(&self) -> Result<Arc<dyn MailStore>, MailError> {
+        Ok(self.session().await?.store)
+    }
+
+    /// Ящик и доверенные `authserv-id` — из одного чтения одобренных настроек.
+    async fn session(&self) -> Result<StoreSession, MailError> {
+        let account = self.approved_account().await?;
+        let authserv_ids = Some(mail_api::authres::trusted_authserv_ids(&account));
+        let mut cached = self.cached.lock().await;
+        if let Some((known, store)) = cached.as_ref()
+            && *known == account
+        {
+            return Ok(StoreSession {
+                store: store.clone(),
+                authserv_ids,
+            });
+        }
+        let store = build_store(
+            &self.profile,
+            &account,
+            self.credentials.clone(),
+            self.options.clone(),
+        )?;
+        *cached = Some((account, store.clone()));
+        Ok(StoreSession {
+            store,
+            authserv_ids,
+        })
+    }
+}
+
+/// Единственное место, где создаётся IMAP-клиент. Не подключается: соединение открывается
+/// при первом запросе к ящику.
+fn build_store(
+    profile: &str,
+    account: &AccountConfig,
+    credentials: Arc<dyn CredentialStore>,
+    options: ImapOptions,
+) -> Result<Arc<dyn MailStore>, MailError> {
+    // Те же проверки, что при сохранении профиля: логин уходит в команду IMAP.
+    Profile::new(account.clone()).validate().map_err(|err| {
+        MailError::Config(format!(
+            "the approved mailbox settings of profile `{profile}` are invalid ({err:#}); fix \
+             them with `mail-mcp ui`"
+        ))
+    })?;
+    let auth: Arc<dyn ImapAuth> = match account.auth {
+        AuthMethod::AppPassword => Arc::new(PasswordAuth::new(
+            profile,
+            account.username.clone(),
+            credentials,
+        )),
+        AuthMethod::OAuth => Arc::new(OAuthAuth::from_account(credentials, profile, account)?),
+    };
+    Ok(Arc::new(ImapStore::new(account, auth, options)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use mail_api::account::{IMAPS_PORT, Provider};
+    use mail_api::credentials::MemoryCredentialStore;
+    use mail_mcp_core::policy::Mode;
+    use mcp_kit::ProfileAccess;
+    use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
+
+    use super::*;
+
+    fn account(host: &str) -> AccountConfig {
+        AccountConfig {
+            provider: Provider::Yandex,
+            host: host.into(),
+            port: IMAPS_PORT,
+            username: "me@example.com".into(),
+            auth: AuthMethod::AppPassword,
+            oauth_client_id: None,
+            authserv_ids: vec![],
+        }
+    }
+
+    fn sources(
+        policy: Arc<Mutex<Option<Policy>>>,
+        account: Arc<Mutex<Option<AccountConfig>>>,
+    ) -> Sources {
+        Sources {
+            credentials: Arc::new(MemoryCredentialStore::default()),
+            policy: Arc::new(move |_profile: &str| match policy.lock().unwrap().clone() {
+                Some(value) => LoadedValue {
+                    value,
+                    warning: None,
+                },
+                None => LoadedValue {
+                    value: Policy::default(),
+                    warning: Some("no approved policy".into()),
+                },
+            }),
+            account: Arc::new(move |_profile: &str| Ok(account.lock().unwrap().clone())),
+            imap: ImapOptions::default(),
+            jq: JqRunner::in_process(),
+        }
+    }
+
+    fn empty_sources() -> Sources {
+        sources(Arc::default(), Arc::default())
+    }
+
+    fn repo(dir: &Path) -> ProfileRepo {
+        ProfileRepo::new(dir.join("config"), dir.join("data"))
+    }
+
+    #[test]
+    fn starts_without_profile_and_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = Setup::load("work", &[], &repo(dir.path()), None, &empty_sources()).unwrap();
+        assert_eq!(setup.config.profile, "work");
+        assert_eq!(setup.config.mailbox, "");
+        assert!(setup.config.authserv_ids.is_empty());
+        assert!(!setup.config.allowed_dirs.is_empty());
+        let text = setup.warnings.join("\n");
+        assert!(text.contains("does not exist"), "{text}");
+        assert!(text.contains("no approved policy"), "{text}");
+        // Минимальная политика: не видно ничего.
+        assert_eq!(setup.policy.current(), Policy::default());
+        assert!(Setup::load("a b", &[], &repo(dir.path()), None, &empty_sources()).is_err());
+    }
+
+    #[test]
+    fn unreadable_account_leaves_authserv_ids_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sources = empty_sources();
+        sources.account = Arc::new(|_: &str| anyhow::bail!("keychain is locked"));
+        let setup = Setup::load("work", &[], &repo(dir.path()), None, &sources).unwrap();
+        assert!(setup.config.authserv_ids.is_empty());
+        assert!(setup.warnings.join("\n").contains("locked"));
+    }
+
+    #[test]
+    fn approved_account_gives_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let mut saved = account("imap.example.org");
+        saved.username = "file@example.org".into();
+        repo.save("work", &Profile::new(saved)).unwrap();
+        let sources = sources(
+            Arc::new(Mutex::new(Some(Policy::default()))),
+            Arc::new(Mutex::new(Some(account("imap.yandex.ru")))),
+        );
+        let setup = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        // Адрес — из одобренных настроек, а не из profiles.toml; доверенные `authserv-id`
+        // не фиксируются при старте, а берутся на каждом вызове (`session`).
+        assert_eq!(setup.config.mailbox, "me@example.com");
+        assert!(setup.config.authserv_ids.is_empty());
+        assert!(setup.warnings.is_empty(), "{:?}", setup.warnings);
+    }
+
+    #[tokio::test]
+    async fn session_authserv_ids_follow_the_approved_account() {
+        let account_slot = Arc::new(Mutex::new(Some(account("imap.yandex.ru"))));
+        let sources = sources(Arc::default(), account_slot.clone());
+        let provider = ImapStoreProvider::new("work", &sources);
+        let first = provider.session().await.unwrap();
+        assert_eq!(
+            first.authserv_ids,
+            Some(mail_api::authres::trusted_authserv_ids(&account(
+                "imap.yandex.ru"
+            )))
+        );
+        // Владелец сменил доверенные серверы в TUI: следующий вызов видит новые.
+        let mut changed = account("imap.yandex.ru");
+        changed.authserv_ids = vec!["mx.example.net".into()];
+        *account_slot.lock().unwrap() = Some(changed);
+        let second = provider.session().await.unwrap();
+        assert_eq!(second.authserv_ids, Some(vec!["mx.example.net".to_owned()]));
+    }
+
+    #[test]
+    fn invalid_journal_retention_does_not_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        repo.save("work", &Profile::new(account("imap.yandex.ru")))
+            .unwrap();
+        // Испорченный вручную файл: срок 0 стёр бы весь журнал.
+        let path = repo.path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replace("journal_retention_days = 90", "journal_retention_days = 0");
+        assert!(text.contains("journal_retention_days = 0"), "{text}");
+        std::fs::write(&path, text).unwrap();
+
+        let journal_path = repo.journal_path("work").unwrap();
+        let journal = FileJournal::new(&journal_path);
+        journal
+            .record(&mail_mcp_core::journal::JournalEntry {
+                time: 1,
+                profile: "work".into(),
+                tool: "get_message".into(),
+                mode: Mode::Rules,
+                message: None,
+                query: None,
+                count: None,
+            })
+            .unwrap();
+        let setup = Setup::load("work", &[], &repo, None, &empty_sources()).unwrap();
+        assert!(
+            setup.warnings.join("\n").contains("journal_retention_days"),
+            "{:?}",
+            setup.warnings
+        );
+        let left = journal
+            .list(&mail_mcp_core::journal::JournalFilter::default())
+            .unwrap();
+        assert_eq!(left.len(), 1);
+    }
+
+    #[test]
+    fn allow_path_flags_only_narrow_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let allowed = dir.path().join("mail");
+        std::fs::create_dir_all(allowed.join("sub")).unwrap();
+        let mut profile = Profile::new(account("imap.yandex.ru"));
+        profile.allow_path = vec![allowed.clone()];
+        repo.save("work", &profile).unwrap();
+        let sources = empty_sources();
+
+        // Linux и Windows: одобрения нет, каталоги профиля действуют.
+        let setup = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        let allowed = canonical(&allowed);
+        assert!(setup.config.allowed_dirs.contains(&allowed));
+
+        let sub = allowed.join("sub");
+        let setup = Setup::load("work", std::slice::from_ref(&sub), &repo, None, &sources).unwrap();
+        assert!(setup.config.allowed_dirs.contains(&sub));
+        assert!(!setup.config.allowed_dirs.contains(&allowed));
+
+        let outside = dir.path().to_path_buf();
+        let err = Setup::load("work", &[outside], &repo, None, &sources)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("--allow-path"), "{err}");
+
+        // macOS без одобрения: каталоги профиля не действуют, сервер предупреждает.
+        let approvals = MemoryApprovals::default();
+        let setup = Setup::load("work", &[], &repo, Some(&approvals), &sources).unwrap();
+        assert!(!setup.config.allowed_dirs.contains(&allowed));
+        assert!(setup.warnings.join("\n").contains("not approved"));
+
+        approvals.items.borrow_mut().insert(
+            "work".into(),
+            ProfileAccess::new(mcp_kit::AccessLevel::Read, vec![allowed.clone()]),
+        );
+        let setup = Setup::load("work", &[], &repo, Some(&approvals), &sources).unwrap();
+        assert!(setup.config.allowed_dirs.contains(&allowed));
+    }
+
+    #[test]
+    fn policy_is_read_on_every_call() {
+        let policy = Arc::new(Mutex::new(None));
+        let source =
+            ApprovedPolicySource::new("work", sources(policy.clone(), Arc::default()).policy);
+        assert_eq!(
+            source.initial_warning().as_deref(),
+            Some("no approved policy")
+        );
+        assert_eq!(source.current(), Policy::default());
+        let all = Policy {
+            mode: Mode::All,
+            ..Policy::default()
+        };
+        *policy.lock().unwrap() = Some(all.clone());
+        assert_eq!(source.current(), all);
+        *policy.lock().unwrap() = None;
+        assert_eq!(source.current(), Policy::default());
+    }
+
+    #[tokio::test]
+    async fn store_is_lazy_and_follows_the_approved_account() {
+        let account_slot = Arc::new(Mutex::new(None));
+        let sources = sources(Arc::default(), account_slot.clone());
+        let provider = ImapStoreProvider::new("work", &sources);
+        let err = provider.store().await.err().unwrap();
+        assert!(err.to_string().contains("mail-mcp ui"), "{err}");
+
+        // Клиент создаётся без подключения; пока настройки те же — тот же клиент.
+        *account_slot.lock().unwrap() = Some(account("imap.example.com"));
+        let first = provider.store().await.unwrap();
+        let again = provider.store().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        *account_slot.lock().unwrap() = Some(account("imap.example.org"));
+        let other = provider.store().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+
+        // Неверные одобренные настройки — ошибка конфигурации, а не попытка входа.
+        let mut bad = account("imap.example.com");
+        bad.username = "me@example.com\r\nA1 LOGOUT".into();
+        *account_slot.lock().unwrap() = Some(bad);
+        let err = provider.store().await.err().unwrap();
+        assert!(matches!(err, MailError::Config(_)), "{err}");
+
+        // OAuth без client ID — тоже ошибка конфигурации.
+        let mut oauth = account("imap.yandex.ru");
+        oauth.auth = AuthMethod::OAuth;
+        *account_slot.lock().unwrap() = Some(oauth);
+        assert!(matches!(
+            provider.store().await.err().unwrap(),
+            MailError::Config(_)
+        ));
+    }
+}

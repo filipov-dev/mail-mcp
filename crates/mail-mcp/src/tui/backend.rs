@@ -1,0 +1,391 @@
+//! Сервисная часть TUI: профили, одобренные настройки, системное хранилище, журнал, IMAP.
+//!
+//! Состояние TUI ([`super::app::App`]) работает только через трейт [`Backend`], поэтому
+//! тесты не трогают терминал, системное хранилище, Touch ID и сеть.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mail_api::account::{AccountConfig, AuthMethod};
+use mail_api::authres::account_sender_verified;
+use mail_api::credentials::{CredentialStore, KeyringCredentialStore, PasswordAuth, SecretKind};
+use mail_api::imap::{ImapOptions, ImapStore};
+use mail_api::oauth::OAuthAuth;
+use mail_api::store::{MailStore as _, ServerSearch};
+use mail_mcp_core::journal::{FileJournal, Journal as _, JournalEntry, JournalFilter};
+use mail_mcp_core::policy::Policy;
+use mcp_kit::approval;
+use mcp_kit::registrations::{self, ConfigPaths, Found, ServerIdentity};
+
+use super::input::SecretText;
+use super::mailbox::Credentials;
+use super::preview::{self, PreviewData, PreviewMessage};
+use crate::approved::{self, LoadedValue, Saved};
+use crate::profiles::{Profile, ProfileRepo};
+
+/// Имя бинарника.
+pub const BIN: &str = "mail-mcp";
+/// Профиль по умолчанию и переменная окружения с профилем (как у `serve`).
+pub const DEFAULT_PROFILE: &str = "default";
+pub const PROFILE_ENV: &str = "MAIL_MCP_PROFILE";
+
+/// Всё, что TUI показывает о профиле. Без секретов: о паролях и токенах — только наличие.
+#[derive(Debug, Clone)]
+pub struct ProfileData {
+    /// Профиль из `profiles.toml` (`None` — его там нет).
+    pub file: Option<Profile>,
+    /// Одобренные настройки ящика. Только с ними TUI ходит в сеть с паролем или токеном.
+    pub account: Option<AccountConfig>,
+    /// Настройки ящика из `profiles.toml`, если одобренных нет или они не читаются: только
+    /// заполняют форму как неодобренный черновик. Файл может переписать кто угодно (и
+    /// агент), поэтому по нему TUI не подключается.
+    pub unapproved_account: Option<AccountConfig>,
+    /// Замечания о настройках ящика (не одобрены, расходятся, не читаются).
+    pub notes: Vec<String>,
+    pub credentials: Credentials,
+    pub policy: LoadedValue<Policy>,
+    /// Каталоги `allow_path` не одобрены (macOS) или одобрение не читается.
+    pub dirs_note: Option<String>,
+}
+
+/// Результат проверки подключения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckResult {
+    pub summary: String,
+    /// Имена папок ящика (для выбора папки в правиле).
+    pub folders: Vec<String>,
+}
+
+/// Сервисная часть TUI. Ошибки — текстом для строки состояния, без секретов.
+pub trait Backend {
+    /// Имена профилей из `profiles.toml`.
+    fn profile_names(&self) -> Result<Vec<String>, String>;
+    /// Настройки, учётные данные (наличие) и политика профиля.
+    fn load(&self, profile: &str) -> ProfileData;
+    /// Сохраняет настройки ящика: сначала одобренные (на macOS — Touch ID), затем
+    /// `profiles.toml`. Отказ владельца — ошибка, файл не меняется.
+    fn save_mailbox(&self, profile: &str, data: &Profile) -> Result<Saved, String>;
+    /// Пишет секрет в системное хранилище.
+    fn set_secret(&self, profile: &str, kind: SecretKind, value: &SecretText)
+    -> Result<(), String>;
+    /// Удаляет пароль приложения и токены OAuth профиля.
+    fn remove_credentials(&self, profile: &str) -> Result<(), String>;
+    /// Удаляет профиль: секреты, запись `profiles.toml`, одобренные настройки.
+    fn delete_profile(&self, profile: &str) -> Result<(), String>;
+    /// Сохраняет политику; расширение — после одобрения владельца.
+    fn save_policy(&self, profile: &str, policy: &Policy) -> Result<Saved, String>;
+    fn journal(&self, profile: &str, filter: &JournalFilter) -> Result<Vec<JournalEntry>, String>;
+    /// Удаляет записи журнала старше `before` (секунды Unix).
+    fn prune_journal(&self, profile: &str, before: i64) -> Result<usize, String>;
+    /// Меняет срок хранения журнала в `profiles.toml`.
+    fn save_retention(&self, profile: &str, days: u32) -> Result<(), String>;
+    /// Сохраняет каталоги `allow_path`: сначала одобрение прав (macOS: Touch ID или пароль,
+    /// на других ОС без запроса), затем `profiles.toml`. Отказ — ошибка, файл не меняется.
+    /// Возвращает сохранённые каталоги (после разрешения ссылок) и был ли запрос.
+    fn save_dirs(&self, profile: &str, dirs: &[PathBuf]) -> Result<(Vec<PathBuf>, bool), String>;
+    /// Регистрации сервера в MCP-клиентах.
+    fn registrations(&self) -> Found;
+    /// Вход в ящик с сохранёнными настройками и учётными данными.
+    fn check_connection(
+        &self,
+        profile: &str,
+        account: &AccountConfig,
+    ) -> impl Future<Output = Result<CheckResult, String>>;
+    /// Заголовки последних `limit` писем папки (новые первыми) для предпросмотра политики.
+    /// Тексты писем не скачиваются, журнал выдачи не пишется: это экран владельца.
+    fn preview(
+        &self,
+        profile: &str,
+        account: &AccountConfig,
+        folder: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<PreviewData, String>>;
+}
+
+/// Настоящие файлы, системное хранилище и IMAP.
+pub struct SystemBackend {
+    repo: ProfileRepo,
+    store: Arc<dyn CredentialStore>,
+}
+
+impl SystemBackend {
+    pub fn open() -> anyhow::Result<Self> {
+        Ok(Self {
+            repo: ProfileRepo::open_default()?,
+            store: Arc::new(KeyringCredentialStore),
+        })
+    }
+
+    /// Ящик с одобренными настройками и учётными данными из системного хранилища.
+    /// `expected` — настройки, которые видит владелец; подключение — только если они и есть
+    /// одобренные ([`approved_account`]).
+    fn imap(&self, profile: &str, expected: &AccountConfig) -> Result<ImapStore, String> {
+        let account = &approved_account(profile, expected)?;
+        let auth: Arc<dyn mail_api::auth::ImapAuth> = match account.auth {
+            AuthMethod::AppPassword => Arc::new(PasswordAuth::new(
+                profile,
+                account.username.clone(),
+                self.store.clone(),
+            )),
+            AuthMethod::OAuth => Arc::new(
+                OAuthAuth::from_account(self.store.clone(), profile, account).map_err(text)?,
+            ),
+        };
+        ImapStore::new(account, auth, ImapOptions::default()).map_err(text)
+    }
+}
+
+/// Одобренные настройки ящика, если они совпадают с `expected`. Пароль или токен уходит
+/// только туда, куда разрешил владелец: настройки из `profiles.toml` (их может переписать
+/// агент) и несохранённый черновик для подключения не годятся.
+pub fn approved_account(profile: &str, expected: &AccountConfig) -> Result<AccountConfig, String> {
+    match approved::load_account(profile) {
+        Ok(Some(approved)) if approved == *expected => Ok(approved),
+        Ok(Some(_)) => {
+            Err("the approved mailbox settings differ from the form; save the mailbox first".into())
+        }
+        Ok(None) => Err("the mailbox settings are not approved: save the mailbox first".into()),
+        Err(err) => Err(format!("cannot read the approved mailbox: {}", chain(err))),
+    }
+}
+
+/// Замечание, если каталоги профиля не действуют: не одобрены на этом Mac или одобрение
+/// не читается. Проверка — та же, что у `serve` (`approval::verify`).
+fn dirs_note(profile: &str, data: &Profile) -> Option<String> {
+    let store = approval::platform_store(approved::BIN);
+    match approval::verify(store.as_deref(), profile, &data.access()) {
+        Ok(verified) if verified.is_effective() => None,
+        Ok(_) => Some(
+            "the attachment directories are not approved on this Mac: the server ignores them \
+             until you save them here (Touch ID or your password)"
+                .into(),
+        ),
+        Err(err) => Some(format!("attachment directories: {err}")),
+    }
+}
+
+fn text(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+/// `anyhow` с цепочкой причин в одну строку.
+fn chain(err: anyhow::Error) -> String {
+    format!("{err:#}")
+}
+
+impl Backend for SystemBackend {
+    fn profile_names(&self) -> Result<Vec<String>, String> {
+        Ok(self.repo.list().map_err(chain)?.into_keys().collect())
+    }
+
+    fn load(&self, profile: &str) -> ProfileData {
+        let mut notes = Vec::new();
+        let file = match self.repo.get(profile) {
+            Ok(file) => file,
+            Err(err) => {
+                notes.push(format!("profiles.toml: {}", chain(err)));
+                None
+            }
+        };
+        let file_account = file.as_ref().map(|p| p.account.clone());
+        let (account, unapproved_account) = match approved::load_account(profile) {
+            Ok(Some(account)) => {
+                if file_account.as_ref().is_some_and(|f| *f != account) {
+                    notes.push(
+                        "profiles.toml differs from the approved mailbox; the server uses the \
+                         approved one. Save to align them."
+                            .into(),
+                    );
+                }
+                (Some(account), None)
+            }
+            Ok(None) => {
+                if file_account.is_some() {
+                    notes.push(
+                        "the mailbox settings from profiles.toml are not approved: check them \
+                         and save the mailbox to approve them"
+                            .into(),
+                    );
+                }
+                (None, file_account)
+            }
+            Err(err) => {
+                notes.push(format!("approved mailbox: {}", chain(err)));
+                (None, file_account)
+            }
+        };
+        let mut credentials = Credentials::default();
+        for kind in SecretKind::ALL {
+            match self.store.get(profile, kind) {
+                // Значение сразу освобождается (и затирается): TUI нужно только наличие.
+                Ok(value) => credentials.set(kind, value.is_some()),
+                Err(err) => {
+                    credentials.error = Some(text(err));
+                    break;
+                }
+            }
+        }
+        let dirs_note = file.as_ref().and_then(|data| dirs_note(profile, data));
+        ProfileData {
+            file,
+            account,
+            unapproved_account,
+            notes,
+            credentials,
+            policy: approved::load_policy(profile),
+            dirs_note,
+        }
+    }
+
+    fn save_mailbox(&self, profile: &str, data: &Profile) -> Result<Saved, String> {
+        data.validate().map_err(chain)?;
+        let saved = approved::save_account(profile, &data.account).map_err(chain)?;
+        self.repo.save(profile, data).map_err(chain)?;
+        Ok(saved)
+    }
+
+    fn set_secret(
+        &self,
+        profile: &str,
+        kind: SecretKind,
+        value: &SecretText,
+    ) -> Result<(), String> {
+        self.store.set(profile, kind, value.as_str()).map_err(text)
+    }
+
+    fn remove_credentials(&self, profile: &str) -> Result<(), String> {
+        self.store.delete_all(profile).map_err(text)
+    }
+
+    fn delete_profile(&self, profile: &str) -> Result<(), String> {
+        self.repo
+            .remove(profile, self.store.as_ref())
+            .map_err(chain)?;
+        approved::remove(profile).map_err(chain)
+    }
+
+    fn save_policy(&self, profile: &str, policy: &Policy) -> Result<Saved, String> {
+        approved::save_policy(profile, policy).map_err(chain)
+    }
+
+    fn journal(&self, profile: &str, filter: &JournalFilter) -> Result<Vec<JournalEntry>, String> {
+        let path = self.repo.journal_path(profile).map_err(chain)?;
+        FileJournal::new(path).list(filter).map_err(text)
+    }
+
+    fn prune_journal(&self, profile: &str, before: i64) -> Result<usize, String> {
+        let path = self.repo.journal_path(profile).map_err(chain)?;
+        FileJournal::new(path).prune(before).map_err(text)
+    }
+
+    fn save_dirs(&self, profile: &str, dirs: &[PathBuf]) -> Result<(Vec<PathBuf>, bool), String> {
+        let Some(mut data) = self.repo.get(profile).map_err(chain)? else {
+            return Err("save the mailbox first".into());
+        };
+        data.allow_path = dirs.to_vec();
+        data.validate().map_err(chain)?;
+        // Тот же API и та же служба (`mail-mcp.access`), что читает `serve`
+        // (`setup::resolve_dirs` через `approval::resolve_with`).
+        let saved = approval::save_access(approved::BIN, profile, &data.access(), |access| {
+            data.allow_path = access.allow_path.clone();
+            self.repo.save(profile, &data).map_err(chain)
+        })?;
+        Ok((saved.access.allow_path, saved.prompted))
+    }
+
+    fn save_retention(&self, profile: &str, days: u32) -> Result<(), String> {
+        let Some(mut data) = self.repo.get(profile).map_err(chain)? else {
+            return Err("save the mailbox first".into());
+        };
+        data.journal_retention_days = days;
+        self.repo.save(profile, &data).map_err(chain)
+    }
+
+    fn registrations(&self) -> Found {
+        let cwd = std::env::current_dir().ok();
+        registrations::find(
+            &ConfigPaths::discover(cwd.as_deref()),
+            &ServerIdentity {
+                exe_stem: BIN,
+                default_profile: DEFAULT_PROFILE,
+                profile_env: PROFILE_ENV,
+            },
+        )
+    }
+
+    async fn check_connection(
+        &self,
+        profile: &str,
+        account: &AccountConfig,
+    ) -> Result<CheckResult, String> {
+        let store = self.imap(profile, account)?;
+        let result = async {
+            let report = store.check().await.map_err(text)?;
+            let folders = store.folders().await.map_err(text)?;
+            Ok(CheckResult {
+                summary: format!(
+                    "signed in to {}: {} folder(s)",
+                    account.host, report.folders
+                ),
+                folders: folders
+                    .into_iter()
+                    .filter(|f| f.selectable)
+                    .map(|f| f.name)
+                    .collect(),
+            })
+        }
+        .await;
+        store.disconnect().await;
+        result
+    }
+
+    async fn preview(
+        &self,
+        profile: &str,
+        account: &AccountConfig,
+        folder: &str,
+        limit: usize,
+    ) -> Result<PreviewData, String> {
+        let store = self.imap(profile, account)?;
+        let result = async {
+            // Список папок нужен и для разделителя уровней, и чтобы `ImapStore` знал
+            // серверное имя папки.
+            let folders = store.folders().await.map_err(text)?;
+            let Some(found) = folders
+                .iter()
+                .find(|f| preview::same_folder(&f.name, folder))
+            else {
+                return Err(format!("folder `{folder}` not found in the mailbox"));
+            };
+            let name = found.name.clone();
+            let delimiter = preview::delimiter_for(&folders, &name);
+            let uids = store
+                .uids(&name, &ServerSearch::default())
+                .await
+                .map_err(text)?;
+            let last = &uids.uids[uids.uids.len().saturating_sub(limit)..];
+            // Только заголовки (`BODY.PEEK[HEADER...]`): тексты писем не скачиваются.
+            let headers = store
+                .headers(&name, uids.uid_validity, last)
+                .await
+                .map_err(text)?;
+            let messages = headers
+                .into_iter()
+                .rev()
+                .map(|headers| PreviewMessage {
+                    sender_verified: account_sender_verified(&headers.fields, account),
+                    headers,
+                })
+                .collect();
+            Ok(PreviewData {
+                folder: name,
+                delimiter,
+                messages,
+            })
+        }
+        .await;
+        store.disconnect().await;
+        result
+    }
+}

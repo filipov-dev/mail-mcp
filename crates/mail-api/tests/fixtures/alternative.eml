@@ -1,0 +1,17 @@
+From: news@example.com
+To: reader@example.net
+Subject: =?utf-8?B?0J3QvtCy0L7RgdGC0Lg=?=
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt-1"
+
+--alt-1
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: base64
+
+0KLQtdC60YHRgiDQv9C40YHRjNC80LAg0LTQu9GPINC/0YDQvtGB0YLQvtCz0L4g0LrQu9C40LXQ
+vdGC0LAuCg==
+--alt-1
+Content-Type: text/html; charset=utf-8
+
+<p>HTML-версия <b>письма</b></p>
+--alt-1--

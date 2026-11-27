@@ -1,0 +1,44 @@
+[package]
+name = "mail-mcp"
+description = "MCP server and CLI for reading mail over IMAP with access rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "mail-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+dirs = "7.0.0"
+mail-api = { version = "0.1.0", path = "../mail-api" }
+mail-mcp-core = { version = "0.1.0", path = "../mail-mcp-core" }
+mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.2.0" }
+# TUI (`mail-mcp ui`): та же версия и возможности, что в mcp-kit.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+rmcp = { version = "3.8.0", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Атомарная запись `profiles.toml`: временный файл (0600 на unix) и переименование.
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "signal", "io-util", "io-std", "time"] }
+toml = "1.2.0"
+toml_edit = "0.25.18"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"] }
+url = "2.5.8"
+zeroize = "1.8.2"
+
+[dev-dependencies]
+# Проверка, что записи `log` (async-imap) не попадают в stderr.
+log = "0.4.35"
+rmcp = { version = "3.8.0", default-features = false, features = ["client", "server"] }
+
+[lints]
+workspace = true

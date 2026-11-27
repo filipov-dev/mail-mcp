@@ -1,0 +1,23 @@
+From: boss@example.com
+To: user@example.net
+Subject: Fwd: Question
+Message-ID: <fwd.1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="fwd-1"
+
+--fwd-1
+Content-Type: text/plain; charset=utf-8
+
+Посмотри письмо ниже.
+--fwd-1
+Content-Type: message/rfc822
+Content-Disposition: attachment
+
+From: client@example.org
+To: boss@example.com
+Subject: Question
+Message-ID: <orig.1@example.org>
+Content-Type: text/plain; charset=utf-8
+
+Когда будет готово?
+--fwd-1--

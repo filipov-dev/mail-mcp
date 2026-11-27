@@ -1,0 +1,22 @@
+Delivered-To: user@example.net
+Authentication-Results: mx.google.com;
+       dkim=pass header.i=@example.com header.s=sel1 header.b=AbCd;
+       spf=pass (google.com: domain of bounce@example.com designates 192.0.2.1 as
+        permitted sender) smtp.mailfrom=bounce@example.com;
+       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=example.com
+X-Original-To: alias@example.net
+Delivered-To: alias@example.net
+Authentication-Results: relay.example.org; spf=none
+From: "Sender, Jr." <sender@example.com>
+To: Team: alice@example.net, Bob <bob@example.net>;, carol@example.net
+Cc: undisclosed-recipients:;
+Subject: =?utf-8?Q?=D0=9F=D1=80=D0=B8=D0=B2=D0=B5=D1=82?= =?utf-8?B?LCDQvNC40YA=?=
+Date: Thu, 05 Nov 2026 12:00:00 +0100
+Message-ID: <msg.3@example.com>
+In-Reply-To: <msg.2@example.com>
+References: <msg.1@example.com>
+ <msg.2@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain
+
+body
