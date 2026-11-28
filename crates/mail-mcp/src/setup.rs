@@ -15,13 +15,14 @@ use mail_api::MailError;
 use mail_api::account::{AccountConfig, AuthMethod};
 use mail_api::auth::ImapAuth;
 use mail_api::credentials::{
-    CredentialStore, KeyringCredentialStore, PasswordAuth, validate_profile_name,
+    CredentialStore, KeyringCredentialStore, PasswordAuth, SecretKind, validate_profile_name,
 };
 use mail_api::imap::{ImapOptions, ImapStore};
 use mail_api::oauth::OAuthAuth;
 use mail_api::store::MailStore;
 use mail_mcp_core::journal::{FileJournal, Journal};
 use mail_mcp_core::jq::JqRunner;
+use mail_mcp_core::message_id::MessageIds;
 use mail_mcp_core::policy::Policy;
 use mail_mcp_core::policy_store::PolicySource;
 use mail_mcp_core::server::{MailServer, ServerConfig, StoreProvider, StoreSession};
@@ -40,6 +41,8 @@ pub const PROFILE_ENV: &str = "MAIL_MCP_PROFILE";
 pub type PolicyLoader = Arc<dyn Fn(&str) -> LoadedValue<Policy> + Send + Sync>;
 /// Чтение одобренных настроек ящика профиля.
 pub type AccountLoader = Arc<dyn Fn(&str) -> anyhow::Result<Option<AccountConfig>> + Send + Sync>;
+/// Одобрен ли кэш заголовков профиля ([`approved::load_header_cache`]).
+pub type HeaderCacheLoader = Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>;
 
 /// Откуда сервер берёт секреты и одобренные значения. В тестах — хранилища в памяти.
 #[derive(Clone)]
@@ -47,6 +50,7 @@ pub struct Sources {
     pub credentials: Arc<dyn CredentialStore>,
     pub policy: PolicyLoader,
     pub account: AccountLoader,
+    pub header_cache: HeaderCacheLoader,
     pub imap: ImapOptions,
     /// Где выполняются фильтры `jq`.
     pub jq: JqRunner,
@@ -60,6 +64,7 @@ impl Sources {
             credentials: Arc::new(KeyringCredentialStore),
             policy: Arc::new(approved::load_policy),
             account: Arc::new(approved::load_account),
+            header_cache: Arc::new(approved::load_header_cache),
             imap: ImapOptions::default(),
             jq: crate::cli::jq_worker::current_runner(),
         }
@@ -151,6 +156,34 @@ impl Setup {
             }
         }
 
+        // Кэш заголовков — только если он включён в профиле. Одобрение владельца
+        // проверяется на каждом вызове (`ImapStoreProvider::session`): выключение в TUI
+        // действует без перезапуска; здесь — только предупреждение при старте.
+        let cache = match &saved {
+            Some(saved) if saved.header_cache => {
+                match (sources.header_cache)(profile) {
+                    Ok(true) => {}
+                    Ok(false) => warnings.push(format!(
+                        "header_cache is on for profile `{profile}` in profiles.toml, but the \
+                         owner did not approve it on this computer; the header cache is not \
+                         used. Turn it on in `mail-mcp ui`"
+                    )),
+                    Err(err) => {
+                        warnings.push(format!("{err:#}; the header cache is not used"));
+                    }
+                }
+                Some(repo.cache_path(profile)?)
+            }
+            _ => None,
+        };
+
+        // Без одобренного ящика писем не будет и id не выдаются: ключ в хранилище не нужен.
+        let message_ids = if account.is_some() {
+            message_ids(profile, sources.credentials.as_ref(), &mut warnings)
+        } else {
+            MessageIds::process()
+        };
+
         let mut allowed_dirs = default_dirs();
         for dir in extra_dirs {
             if !allowed_dirs.contains(&dir) {
@@ -163,9 +196,10 @@ impl Setup {
                 mailbox,
                 allowed_dirs,
                 jq: sources.jq.clone(),
+                message_ids,
                 ..ServerConfig::default()
             },
-            store: Arc::new(ImapStoreProvider::new(profile, sources)),
+            store: Arc::new(ImapStoreProvider::new(profile, sources).with_cache(cache)),
             policy: Arc::new(policy),
             journal: Arc::new(journal),
             warnings,
@@ -174,6 +208,26 @@ impl Setup {
 
     pub fn server(self) -> MailServer {
         MailServer::new(self.config, self.store, self.policy, self.journal)
+    }
+}
+
+/// Подпись идентификаторов писем ключом профиля из системного хранилища (нет — создаётся):
+/// идентификаторы переживают перезапуск и действуют между вызовами `mail-mcp call`. Хранилище
+/// недоступно — ключ процесса с предупреждением. В файл на диске ключ не пишется: его
+/// прочитал бы любой процесс пользователя.
+fn message_ids(
+    profile: &str,
+    credentials: &dyn CredentialStore,
+    warnings: &mut Vec<String>,
+) -> MessageIds {
+    match crate::keys::load_or_create(credentials, profile, SecretKind::MessageIdKey) {
+        Ok((key, _)) => MessageIds::new(*key),
+        Err(err) => {
+            warnings.push(format!(
+                "{err:#}; message ids are valid only until this server process exits"
+            ));
+            MessageIds::process()
+        }
     }
 }
 
@@ -299,6 +353,9 @@ impl PolicySource for ApprovedPolicySource {
     }
 }
 
+/// Готовый ящик: для каких одобренных настроек и с кэшем ли он.
+type CachedStore = (AccountConfig, bool, Arc<dyn MailStore>);
+
 /// Ленивое подключение к ящику: настройки — одобренные (`mail-mcp.account`, а не
 /// `profiles.toml`), секреты — из системного хранилища при входе.
 ///
@@ -309,7 +366,11 @@ pub struct ImapStoreProvider {
     credentials: Arc<dyn CredentialStore>,
     account: AccountLoader,
     options: ImapOptions,
-    cached: tokio::sync::Mutex<Option<(AccountConfig, Arc<dyn MailStore>)>>,
+    /// Файл кэша заголовков ([`crate::cache`]); `None` — без кэша.
+    cache: Option<PathBuf>,
+    cache_approved: HeaderCacheLoader,
+    /// Ящик для одобренных настроек и того, с кэшем ли он.
+    cached: tokio::sync::Mutex<Option<CachedStore>>,
 }
 
 impl ImapStoreProvider {
@@ -319,7 +380,60 @@ impl ImapStoreProvider {
             credentials: sources.credentials.clone(),
             account: sources.account.clone(),
             options: sources.imap.clone(),
+            cache: None,
+            cache_approved: sources.header_cache.clone(),
             cached: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Ящик с кэшем заголовков в файле `cache` (`None` — без кэша).
+    pub fn with_cache(mut self, cache: Option<PathBuf>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Нужен ли кэш сейчас: включён в профиле и одобрен владельцем. Ошибка хранилища — без
+    /// кэша (с предупреждением).
+    async fn cache_wanted(&self) -> bool {
+        if self.cache.is_none() {
+            return false;
+        }
+        let load = self.cache_approved.clone();
+        let profile = self.profile.clone();
+        match tokio::task::spawn_blocking(move || load(&profile)).await {
+            Ok(Ok(approved)) => approved,
+            Ok(Err(err)) => {
+                tracing::warn!("{err:#}; working without the header cache");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Ящик с кэшем: ключ — из системного хранилища (нет — создаётся, кэш сбрасывается).
+    /// Ключ не получить — ящик без кэша.
+    async fn with_header_cache(
+        &self,
+        store: Arc<dyn MailStore>,
+        path: &std::path::Path,
+        account: &AccountConfig,
+    ) -> Arc<dyn MailStore> {
+        let credentials = self.credentials.clone();
+        let profile = self.profile.clone();
+        let key_path = path.to_path_buf();
+        let key = tokio::task::spawn_blocking(move || {
+            crate::cache::load_or_create_key(credentials.as_ref(), &profile, &key_path)
+        })
+        .await;
+        match key {
+            Ok(Ok(key)) => crate::cache::wrap(store, path, account, key).await,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    "header cache key is not available, working without the cache: {err:#}"
+                );
+                store
+            }
+            Err(_) => store,
         }
     }
 
@@ -351,22 +465,30 @@ impl StoreProvider for ImapStoreProvider {
     async fn session(&self) -> Result<StoreSession, MailError> {
         let account = self.approved_account().await?;
         let authserv_ids = Some(mail_api::authres::trusted_authserv_ids(&account));
+        let use_cache = self.cache_wanted().await;
         let mut cached = self.cached.lock().await;
-        if let Some((known, store)) = cached.as_ref()
+        if let Some((known, with_cache, store)) = cached.as_ref()
             && *known == account
+            && *with_cache == use_cache
         {
             return Ok(StoreSession {
                 store: store.clone(),
                 authserv_ids,
             });
         }
-        let store = build_store(
+        let mut store = build_store(
             &self.profile,
             &account,
             self.credentials.clone(),
             self.options.clone(),
         )?;
-        *cached = Some((account, store.clone()));
+        if let Some(path) = &self.cache
+            && use_cache
+        {
+            // Кэш открывается заново для каждого ящика: кэш другого ящика сбрасывается.
+            store = self.with_header_cache(store, path, &account).await;
+        }
+        *cached = Some((account, use_cache, store.clone()));
         Ok(StoreSession {
             store,
             authserv_ids,
@@ -418,6 +540,7 @@ mod tests {
             username: "me@example.com".into(),
             auth: AuthMethod::AppPassword,
             oauth_client_id: None,
+            oauth_tenant: None,
             authserv_ids: vec![],
         }
     }
@@ -439,6 +562,7 @@ mod tests {
                 },
             }),
             account: Arc::new(move |_profile: &str| Ok(account.lock().unwrap().clone())),
+            header_cache: Arc::new(|_profile: &str| Ok(false)),
             imap: ImapOptions::default(),
             jq: JqRunner::in_process(),
         }
@@ -515,6 +639,109 @@ mod tests {
         *account_slot.lock().unwrap() = Some(changed);
         let second = provider.session().await.unwrap();
         assert_eq!(second.authserv_ids, Some(vec!["mx.example.net".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn header_cache_follows_the_approval_on_every_call() {
+        use mail_api::credentials::SecretKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache").join("work.sqlite3");
+        let approved = Arc::new(Mutex::new(false));
+        let mut sources = sources(
+            Arc::default(),
+            Arc::new(Mutex::new(Some(account("imap.yandex.ru")))),
+        );
+        let flag = approved.clone();
+        sources.header_cache = Arc::new(move |_: &str| Ok(*flag.lock().unwrap()));
+        let credentials = sources.credentials.clone();
+        let provider = ImapStoreProvider::new("work", &sources).with_cache(Some(path.clone()));
+
+        // Не одобрен: без кэша, ключ не создаётся, файла нет.
+        let plain = provider.store().await.unwrap();
+        assert!(
+            credentials
+                .get("work", SecretKind::HeaderCacheKey)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!path.exists());
+        // Одобрен: ключ создан, ящик другой (с кэшем), файл с правами владельца.
+        *approved.lock().unwrap() = true;
+        let cached = provider.store().await.unwrap();
+        assert!(!Arc::ptr_eq(&plain, &cached));
+        assert!(
+            credentials
+                .get("work", SecretKind::HeaderCacheKey)
+                .unwrap()
+                .is_some()
+        );
+        assert!(path.exists());
+        assert!(Arc::ptr_eq(&cached, &provider.store().await.unwrap()));
+        // Одобрение снято: следующий вызов — снова без кэша.
+        *approved.lock().unwrap() = false;
+        assert!(!Arc::ptr_eq(&cached, &provider.store().await.unwrap()));
+    }
+
+    #[test]
+    fn message_ids_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let sources = empty_sources();
+        // Без одобренного ящика ключ не создаётся.
+        Setup::load("work", &[], &repo, None, &sources).unwrap();
+        assert!(
+            sources
+                .credentials
+                .get("work", SecretKind::MessageIdKey)
+                .unwrap()
+                .is_none()
+        );
+        let sources = Sources {
+            account: Arc::new(|_profile: &str| Ok(Some(account("imap.example.com")))),
+            ..sources
+        };
+        let first = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        let reference = mail_api::message::MessageRef {
+            folder: "INBOX".into(),
+            uid_validity: 7,
+            uid: 3,
+        };
+        let id = first.config.message_ids.encode(&reference);
+        // Следующий процесс (`mail-mcp call`) с тем же хранилищем принимает тот же id.
+        let second = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        assert_eq!(
+            second.config.message_ids.decode(&id),
+            Some(reference.clone())
+        );
+        assert!(
+            sources
+                .credentials
+                .get("work", SecretKind::MessageIdKey)
+                .unwrap()
+                .is_some()
+        );
+        // Ключ удалён (профиль удалён) — прежние id не действуют.
+        sources
+            .credentials
+            .delete("work", SecretKind::MessageIdKey)
+            .unwrap();
+        let third = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        assert_eq!(third.config.message_ids.decode(&id), None);
+    }
+
+    #[test]
+    fn unapproved_header_cache_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let mut profile = Profile::new(account("imap.yandex.ru"));
+        profile.header_cache = true;
+        repo.save("work", &profile).unwrap();
+        let setup = Setup::load("work", &[], &repo, None, &empty_sources()).unwrap();
+        assert!(
+            setup.warnings.iter().any(|w| w.contains("did not approve")),
+            "{:?}",
+            setup.warnings
+        );
     }
 
     #[test]

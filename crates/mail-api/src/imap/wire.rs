@@ -14,6 +14,10 @@ pub enum Arg<'a> {
     Raw(&'a str),
     /// Строка: в кавычках, если можно, иначе литералом `{n}`.
     Str(&'a str),
+    /// `(` — без пробела после: `(FROM "a" TO "b")`.
+    Open,
+    /// `)` — без пробела перед (в том числе сразу после содержимого литерала).
+    Close,
 }
 
 impl Arg<'_> {
@@ -35,12 +39,19 @@ fn quotable(s: &str) -> bool {
 /// с содержимого литерала.
 pub fn build(verb: &str, args: &[Arg<'_>]) -> Vec<String> {
     let mut parts = vec![verb.to_string()];
+    // После `(` следующий аргумент идёт без пробела.
+    let mut glued = false;
     for arg in args {
         let Some(current) = parts.last_mut() else {
             break;
         };
-        current.push(' ');
+        if !glued && !matches!(arg, Arg::Close) {
+            current.push(' ');
+        }
+        glued = matches!(arg, Arg::Open);
         match arg {
+            Arg::Open => current.push('('),
+            Arg::Close => current.push(')'),
             Arg::Raw(text) => current.push_str(text),
             Arg::Str(text) if quotable(text) => {
                 current.push('"');
@@ -224,6 +235,30 @@ mod tests {
                 "UID SEARCH CHARSET UTF-8 FROM {8}".to_string(),
                 "Иван SUBJECT {10}".to_string(),
                 "отчёт ALL".to_string(),
+            ]
+        );
+        assert_eq!(
+            build(
+                "UID SEARCH",
+                &[
+                    Arg::Raw("OR"),
+                    Arg::Open,
+                    Arg::Raw("FROM"),
+                    Arg::Str("a"),
+                    Arg::Raw("SUBJECT"),
+                    Arg::Str("Иван"),
+                    Arg::Close,
+                    Arg::Open,
+                    Arg::Open,
+                    Arg::Raw("TO"),
+                    Arg::Str("b"),
+                    Arg::Close,
+                    Arg::Close,
+                ]
+            ),
+            vec![
+                r#"UID SEARCH OR (FROM "a" SUBJECT {8}"#.to_string(),
+                r#"Иван) ((TO "b"))"#.to_string(),
             ]
         );
         assert_eq!(

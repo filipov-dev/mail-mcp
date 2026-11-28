@@ -12,7 +12,7 @@ use mail_api::account::{AccountConfig, AuthMethod, Provider};
 use mail_api::auth::{ImapAuth, ImapLogin};
 use mail_api::imap::{ImapOptions, ImapStore, TlsRoots};
 use mail_api::message::MessageRef;
-use mail_api::store::{MailStore, ServerSearch};
+use mail_api::store::{MailStore, SearchExpr, ServerSearch};
 use support::fake_imap::{FakeFolder, FakeMessage, FakeServer, Script};
 use zeroize::Zeroizing;
 
@@ -78,6 +78,7 @@ fn account(port: u16) -> AccountConfig {
         username: "user@example.test".into(),
         auth: AuthMethod::AppPassword,
         oauth_client_id: None,
+        oauth_tenant: None,
         authserv_ids: Vec::new(),
     }
 }
@@ -317,6 +318,200 @@ async fn search_criteria_and_charset() {
         ]
     );
     server.assert_read_only();
+}
+
+fn with_cc(mut message: FakeMessage, cc: &str) -> FakeMessage {
+    let text = String::from_utf8(message.raw).unwrap();
+    message.raw = text
+        .replacen("\r\n", &format!("\r\nCc: {cc}\r\n"), 1)
+        .into_bytes();
+    message
+}
+
+/// Отбор по правилам: И, ИЛИ (префиксная цепочка), НЕ, скобки, литералы; «ни одного
+/// письма» — без команды `SEARCH`; сервер, отклонивший отбор, — поиск без отбора.
+#[tokio::test]
+async fn filter_expression() {
+    let list = vec![
+        FakeMessage::new(1, "boss@corp.example", "Invoice May", "x"),
+        FakeMessage::new(2, "boss@corp.example", "Hello", "x"),
+        with_cc(
+            FakeMessage::new(3, "other@example.org", "Отчёт", "x"),
+            "team@example.net",
+        ),
+        FakeMessage::new(4, "spam@example.org", "Invoice", "x"),
+    ];
+    let folders = vec![FakeFolder::new("INBOX", "", 11).with_messages(list)];
+    let server = FakeServer::start(Script {
+        folders: folders.clone(),
+        ..Script::default()
+    })
+    .await;
+    let store = store(&server);
+    let filter = SearchExpr::Or(vec![
+        SearchExpr::And(vec![
+            SearchExpr::From("corp.example".into()),
+            SearchExpr::Subject("invoice".into()),
+        ]),
+        SearchExpr::Or(vec![
+            SearchExpr::Cc("team@example.net".into()),
+            SearchExpr::Subject("отчёт".into()),
+        ]),
+        // Без меток (не Gmail) — ни одного письма.
+        SearchExpr::IfLabels(Box::new(SearchExpr::From("spam@example.org".into()))),
+    ]);
+    let search = ServerSearch {
+        filter: Some(filter.clone()),
+        ..ServerSearch::default()
+    };
+    assert_eq!(store.uids("INBOX", &search).await.unwrap().uids, [1, 3]);
+
+    // Отбор сочетается с условиями агента через И; НЕ на верхнем уровне.
+    let search = ServerSearch {
+        subject: Some("invoice".into()),
+        filter: Some(SearchExpr::And(vec![
+            SearchExpr::Not(Box::new(SearchExpr::From("spam".into()))),
+            SearchExpr::And(vec![]),
+        ])),
+        ..ServerSearch::default()
+    };
+    assert_eq!(store.uids("INBOX", &search).await.unwrap().uids, [1]);
+
+    // Ни одного письма: сервер не спрашивается, `UIDVALIDITY` — из `EXAMINE`.
+    let nothing = ServerSearch {
+        filter: Some(SearchExpr::Or(vec![SearchExpr::IfLabels(Box::new(
+            SearchExpr::And(vec![]),
+        ))])),
+        ..ServerSearch::default()
+    };
+    let found = store.uids("INBOX", &nothing).await.unwrap();
+    assert_eq!((found.uid_validity, found.uids.len()), (11, 0));
+
+    // Набор UID (ручные отметки) — через ИЛИ с остальным отбором, подряд — диапазоном.
+    let marked = ServerSearch {
+        filter: Some(SearchExpr::Or(vec![
+            SearchExpr::From("spam@example.org".into()),
+            SearchExpr::Uids(vec![3, 2, 9]),
+        ])),
+        ..ServerSearch::default()
+    };
+    assert_eq!(store.uids("INBOX", &marked).await.unwrap().uids, [2, 3, 4]);
+
+    assert_eq!(
+        server.commands_starting("UID SEARCH"),
+        [
+            "UID SEARCH CHARSET UTF-8 OR (FROM \"corp.example\" SUBJECT \"invoice\") OR \
+             CC \"team@example.net\" SUBJECT {10}отчёт",
+            r#"UID SEARCH SUBJECT "invoice" NOT FROM "spam""#,
+            r#"UID SEARCH OR FROM "spam@example.org" UID 2:3,9"#,
+        ]
+    );
+    server.assert_read_only();
+
+    // Сервер не знает `OR`: поиск повторяется без отбора (кандидатов больше, но не меньше).
+    let strict = FakeServer::start(Script {
+        folders,
+        rejected_search_key: Some("OR".into()),
+        ..Script::default()
+    })
+    .await;
+    let store = self::store(&strict);
+    let search = ServerSearch {
+        from: Some("example".into()),
+        filter: Some(filter),
+        ..ServerSearch::default()
+    };
+    assert_eq!(
+        store.uids("INBOX", &search).await.unwrap().uids,
+        [1, 2, 3, 4]
+    );
+    let sent = strict.commands_starting("UID SEARCH");
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1], r#"UID SEARCH FROM "example""#);
+}
+
+/// Gmail: под `IfLabels` — вложенное выражение; тема, домены и заголовки отбор не сужают
+/// (Gmail ищет словами).
+#[tokio::test]
+async fn filter_on_gmail() {
+    let server = FakeServer::start(Script {
+        capabilities: "IMAP4rev1 X-GM-EXT-1 AUTH=XOAUTH2".into(),
+        folders: vec![FakeFolder::new("INBOX", "", 3).with_messages(messages(3))],
+        ..Script::default()
+    })
+    .await;
+    let store = store(&server);
+    let search = ServerSearch {
+        filter: Some(SearchExpr::Or(vec![
+            SearchExpr::IfLabels(Box::new(SearchExpr::From("sender1@".into()))),
+            SearchExpr::And(vec![
+                SearchExpr::From("sender2@".into()),
+                SearchExpr::Subject("Q3-report".into()),
+                SearchExpr::Or(vec![
+                    SearchExpr::To("example.test".into()),
+                    SearchExpr::Header("Delivered-To".into(), "x@example.test".into()),
+                ]),
+            ]),
+        ])),
+        ..ServerSearch::default()
+    };
+    assert_eq!(store.uids("INBOX", &search).await.unwrap().uids, [1, 2]);
+    // Тема под НЕ на Gmail — «не знаю»: НЕ ни одного письма — все письма, отбора нет.
+    let search = ServerSearch {
+        filter: Some(SearchExpr::Not(Box::new(SearchExpr::Subject("x".into())))),
+        ..ServerSearch::default()
+    };
+    assert_eq!(store.uids("INBOX", &search).await.unwrap().uids, [1, 2, 3]);
+    assert_eq!(
+        server.commands_starting("UID SEARCH"),
+        [
+            r#"UID SEARCH OR FROM "sender1@" FROM "sender2@""#,
+            "UID SEARCH ALL"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn filter_is_strict_for_mail_services() {
+    // Почтовая служба без расширений Gmail: поиск по индексу, домены и заголовки не сужают.
+    let server = FakeServer::start(Script {
+        folders: vec![FakeFolder::new("INBOX", "", 3).with_messages(messages(3))],
+        ..Script::default()
+    })
+    .await;
+    let mut account = account(server.port);
+    account.provider = Provider::Yandex;
+    let options = ImapOptions {
+        tls: TlsRoots::Custom(server.client_config()),
+        ..ImapOptions::default()
+    };
+    let store = ImapStore::new(&account, TestAuth::password(), options).expect("store");
+    let search = ServerSearch {
+        filter: Some(SearchExpr::Or(vec![
+            SearchExpr::From("sender1@example.test".into()),
+            SearchExpr::And(vec![
+                SearchExpr::From("sender2@example.test".into()),
+                SearchExpr::Or(vec![
+                    SearchExpr::To("me@example.test".into()),
+                    SearchExpr::Header("Delivered-To".into(), "me@example.test".into()),
+                ]),
+            ]),
+        ])),
+        ..ServerSearch::default()
+    };
+    assert_eq!(store.uids("INBOX", &search).await.unwrap().uids, [1, 2]);
+    let domain = ServerSearch {
+        filter: Some(SearchExpr::From("example.test".into())),
+        ..ServerSearch::default()
+    };
+    assert_eq!(store.uids("INBOX", &domain).await.unwrap().uids, [1, 2, 3]);
+    assert_eq!(
+        server.commands_starting("UID SEARCH"),
+        [
+            r#"UID SEARCH OR FROM "sender1@example.test" FROM "sender2@example.test""#,
+            "UID SEARCH ALL"
+        ]
+    );
 }
 
 #[tokio::test]

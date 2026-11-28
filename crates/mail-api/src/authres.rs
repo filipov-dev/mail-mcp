@@ -95,6 +95,15 @@ impl MethodResult {
 ///   доверенные: их результаты подписи отправителя не касаются, а лишний доверенный
 ///   `authserv-id` — лишнее место для подделки. Методы каждого имени ограничены
 ///   ([`allowed_methods`]). Надёжность средняя.
+/// - Outlook.com и Microsoft 365 — пусто. Exchange Online пишет заголовок без
+///   `authserv-id` (вопреки RFC 8601): значение начинается сразу с результатов,
+///   `spf=pass (sender IP is …) smtp.mailfrom=…; dkim=pass (signature was verified)
+///   header.d=…;dmarc=pass action=none header.from=…;compauth=pass reason=100`
+///   (<https://learn.microsoft.com/en-us/defender-office-365/message-headers-eop-mdo>).
+///   Узнать заголовок провайдера по имени нельзя, а признак «первое слово — `spf`» есть у
+///   любого вписанного отправителем заголовка, поэтому подпись отправителя для Microsoft
+///   не подтверждается. Если перед ящиком стоит свой шлюз, который пишет заголовок со своим
+///   `authserv-id`, его задают в профиле.
 /// - Свой сервер — пусто: без явного списка в профиле подпись не считается проверенной.
 ///
 /// Если значения провайдера разойдутся с настоящими, проверка вернёт «не подтверждено» (а
@@ -108,7 +117,7 @@ pub fn default_authserv_ids(provider: Provider) -> &'static [&'static str] {
             "dkim-verifier.icloud.com",
             "spf.icloud.com",
         ],
-        Provider::Custom => &[],
+        Provider::Outlook | Provider::Custom => &[],
     }
 }
 

@@ -79,11 +79,12 @@ pub enum Action {
 }
 
 /// Порядок полей при переключении.
-const FIELDS: [Field; 4] = [
+const FIELDS: [Field; 5] = [
     Field::Sender,
     Field::Recipient,
     Field::Folder,
     Field::Subject,
+    Field::Text,
 ];
 
 /// Название поля.
@@ -93,24 +94,34 @@ pub fn field_title(field: Field) -> &'static str {
         Field::Recipient => "Recipient",
         Field::Folder => "Folder",
         Field::Subject => "Subject",
+        Field::Text => "Text",
     }
 }
 
-/// Что сравнивается: подсказка к полю.
-pub fn field_hint(field: Field) -> &'static str {
+/// Что сравнивается: подсказка к полю (для темы — и к проверке: слова или выражение).
+pub fn field_hint(field: Field, op: Op) -> &'static str {
     match field {
         Field::Sender => "From address: user@example.com or @example.com (with subdomains)",
         Field::Recipient => "To, Cc, Delivered-To: user@example.com or @example.com",
         Field::Folder => "folder name (Gmail: label), exact",
+        Field::Subject if op.is_regex() => {
+            "regular expression, case-insensitive ((?-i) turns it off); Re:/Fwd: kept"
+        }
         Field::Subject => "whole words, case-insensitive; Re:/Fwd: ignored",
+        Field::Text => {
+            "whole words in the message text; downloaded only for messages that pass the \
+             other conditions"
+        }
     }
 }
 
 /// Название проверки для поля.
 pub fn op_title(field: Field, op: Op) -> &'static str {
     match (field, op) {
-        (Field::Subject, Op::Matches) => "contains",
-        (Field::Subject, Op::NotMatches) => "does not contain",
+        (_, Op::MatchesRegex) => "matches regex",
+        (_, Op::NotMatchesRegex) => "does not match regex",
+        (Field::Subject | Field::Text, Op::Matches) => "contains",
+        (Field::Subject | Field::Text, Op::NotMatches) => "does not contain",
         (_, Op::Matches) => "matches",
         (_, Op::NotMatches) => "does not match",
     }
@@ -121,7 +132,7 @@ pub fn flag_title(field: Field) -> Option<&'static str> {
     match field {
         Field::Sender => Some("Verified sender only (DKIM/DMARC)"),
         Field::Folder => Some("Include subfolders"),
-        Field::Recipient | Field::Subject => None,
+        Field::Recipient | Field::Subject | Field::Text => None,
     }
 }
 
@@ -130,7 +141,7 @@ pub fn flag_value(condition: &Condition) -> bool {
     match condition.field {
         Field::Sender => condition.require_verified,
         Field::Folder => condition.include_subfolders,
-        Field::Recipient | Field::Subject => false,
+        Field::Recipient | Field::Subject | Field::Text => false,
     }
 }
 
@@ -509,26 +520,37 @@ impl PolicyEditor {
         }
     }
 
-    /// Следующее поле. Флаги сбрасываются: у каждого поля свой флаг.
+    /// Следующее поле. Флаги сбрасываются: у каждого поля свой флаг. Регулярные выражения
+    /// есть только у темы: у другого поля проверка становится словами (с тем же знаком).
     fn cycle_field(&mut self, rule: usize, condition: usize) {
         if let Some(c) = self.condition_mut(rule, condition) {
             let index = FIELDS.iter().position(|f| *f == c.field).unwrap_or(0);
             c.field = FIELDS[(index + 1) % FIELDS.len()];
             c.require_verified = false;
             c.include_subfolders = false;
+            if c.field != Field::Subject && c.op.is_regex() {
+                c.op = if c.op.is_negative() {
+                    Op::NotMatches
+                } else {
+                    Op::Matches
+                };
+            }
         }
         self.clamp();
     }
 
-    /// «Совпадает» ↔ «не совпадает». Подтверждение отправителя у «не совпадает» ничего не
+    /// Следующая проверка: «совпадает» ↔ «не совпадает», у темы ещё «совпадает с выражением»
+    /// и «не совпадает с выражением». Подтверждение отправителя у «не совпадает» ничего не
     /// значит (ошибка проверки политики), поэтому снимается.
     fn toggle_op(&mut self, rule: usize, condition: usize) {
         if let Some(c) = self.condition_mut(rule, condition) {
-            c.op = match c.op {
-                Op::Matches => Op::NotMatches,
-                Op::NotMatches => Op::Matches,
+            c.op = match (c.op, c.field) {
+                (Op::Matches, _) => Op::NotMatches,
+                (Op::NotMatches, Field::Subject) => Op::MatchesRegex,
+                (Op::MatchesRegex, Field::Subject) => Op::NotMatchesRegex,
+                (Op::NotMatches | Op::MatchesRegex | Op::NotMatchesRegex, _) => Op::Matches,
             };
-            if c.op == Op::NotMatches {
+            if c.op != Op::Matches {
                 c.require_verified = false;
             }
         }
@@ -539,7 +561,7 @@ impl PolicyEditor {
             return Action::None;
         };
         match c.field {
-            Field::Sender if c.op == Op::NotMatches => {
+            Field::Sender if c.op != Op::Matches => {
                 Action::Status("a verified sender applies only to \"matches\" conditions".into())
             }
             Field::Sender => {
@@ -550,7 +572,7 @@ impl PolicyEditor {
                 c.include_subfolders = !c.include_subfolders;
                 Action::None
             }
-            Field::Recipient | Field::Subject => Action::None,
+            Field::Recipient | Field::Subject | Field::Text => Action::None,
         }
     }
 
@@ -902,6 +924,101 @@ mod tests {
         assert_eq!(
             editor.draft.rules[0].conditions[1].values,
             ["INBOX", "Work/Reports"]
+        );
+    }
+
+    #[test]
+    fn subject_checks_include_regex_and_fields_include_text() {
+        let mut editor = PolicyEditor::default();
+        build_rule(&mut editor);
+        // Условие 2 — папка; переключаем на тему.
+        editor.view = View::Condition {
+            rule: 0,
+            condition: 1,
+            selected: 0,
+        };
+        press(&mut editor, KeyCode::Enter); // Folder -> Subject
+        editor.view = View::Condition {
+            rule: 0,
+            condition: 1,
+            selected: 1,
+        };
+        let mut titles = Vec::new();
+        for _ in 0..4 {
+            press(&mut editor, KeyCode::Enter);
+            let c = &editor.draft.rules[0].conditions[1];
+            titles.push(op_title(c.field, c.op));
+        }
+        assert_eq!(
+            titles,
+            [
+                "does not contain",
+                "matches regex",
+                "does not match regex",
+                "contains"
+            ]
+        );
+        press(&mut editor, KeyCode::Enter);
+        press(&mut editor, KeyCode::Enter);
+        press(&mut editor, KeyCode::Enter); // does not match regex
+        assert_eq!(editor.draft.rules[0].conditions[1].op, Op::NotMatchesRegex);
+        assert!(field_hint(Field::Subject, Op::NotMatchesRegex).contains("regular expression"));
+        // Другое поле: выражение становится словами с тем же знаком.
+        editor.view = View::Condition {
+            rule: 0,
+            condition: 1,
+            selected: 0,
+        };
+        press(&mut editor, KeyCode::Enter); // Subject -> Text
+        let c = &editor.draft.rules[0].conditions[1];
+        assert_eq!((c.field, c.op), (Field::Text, Op::NotMatches));
+        assert_eq!(op_title(c.field, c.op), "does not contain");
+        assert_eq!(
+            editor.condition_rows(0, 1),
+            [
+                CondRow::Field,
+                CondRow::Check,
+                CondRow::Value(0),
+                CondRow::AddValue
+            ]
+        );
+        // У текста проверки только две.
+        editor.view = View::Condition {
+            rule: 0,
+            condition: 1,
+            selected: 1,
+        };
+        press(&mut editor, KeyCode::Enter);
+        assert_eq!(editor.draft.rules[0].conditions[1].op, Op::Matches);
+        press(&mut editor, KeyCode::Enter);
+        assert_eq!(editor.draft.rules[0].conditions[1].op, Op::NotMatches);
+        editor.view = View::Condition {
+            rule: 0,
+            condition: 1,
+            selected: 0,
+        };
+        press(&mut editor, KeyCode::Enter); // Text -> Sender
+        assert_eq!(editor.draft.rules[0].conditions[1].field, Field::Sender);
+    }
+
+    #[test]
+    fn invalid_regex_blocks_saving() {
+        let mut editor = PolicyEditor::default();
+        build_rule(&mut editor);
+        editor.draft.rules[0].conditions.push(Condition {
+            field: Field::Subject,
+            op: Op::MatchesRegex,
+            values: vec!["(unclosed".into()],
+            require_verified: false,
+            include_subfolders: false,
+        });
+        assert_eq!(editor.draft.validate()[0].kind, ProblemKind::InvalidRegex);
+        assert!(editor.ready_to_save().is_err());
+        editor.draft.rules[0].conditions[2].values[0] = "^invoice \\d+$".into();
+        assert!(editor.ready_to_save().is_ok());
+        assert_eq!(
+            condition_summary(&editor.draft.rules[0].conditions[2]),
+            "Subject matches regex \"^invoice \\d+$\""
         );
     }
 }

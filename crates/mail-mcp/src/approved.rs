@@ -1,11 +1,13 @@
 //! Одобренные владельцем настройки профиля в системном хранилище (через `mcp_kit::approval`).
 //!
-//! Режим и правила (`policy`) и настройки ящика (`account`: сервер, порт, логин, способ
-//! входа) хранятся как одобренные значения: изменение, которое расширяет выдачу писем или
-//! меняет, куда сервер отправляет пароль или токен, на macOS требует Touch ID или пароля
-//! владельца. `profiles.toml` для сервера не источник правды о ящике.
+//! Режим и правила (`policy`), настройки ящика (`account`: сервер, порт, логин, способ
+//! входа) и включение кэша заголовков (`cache`) хранятся как одобренные значения:
+//! изменение, которое расширяет выдачу писем, меняет, куда сервер отправляет пароль или
+//! токен, или включает кэш с заголовками скрытых писем, на macOS требует Touch ID или пароля
+//! владельца. `profiles.toml` для сервера не источник правды о ящике и кэше.
 //!
-//! Записи — сервисы `mail-mcp.policy` и `mail-mcp.account` системного хранилища, учётная
+//! Записи — сервисы `mail-mcp.policy`, `mail-mcp.account` и `mail-mcp.cache` системного
+//! хранилища, учётная
 //! запись — имя профиля, значение — JSON. Функции без суффикса работают с системным
 //! хранилищем и подтверждением этой платформы; варианты `*_with` принимают хранилище и
 //! подтверждение явно (тесты: `mcp_kit::approval::testing`).
@@ -26,6 +28,8 @@ pub const BIN: &str = "mail-mcp";
 pub const POLICY_KIND: &str = "policy";
 /// Вид одобренного значения: настройки ящика.
 pub const ACCOUNT_KIND: &str = "account";
+/// Вид одобренного значения: включён ли кэш заголовков.
+pub const CACHE_KIND: &str = "cache";
 
 /// Чем кончилось сохранение.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +70,12 @@ impl Approvable for ApprovedPolicy {
             Mode::Rules => {
                 let rules = self.0.rules.iter().filter(|rule| rule.enabled).count();
                 let noun = if rules == 1 { "rule" } else { "rules" };
-                format!("reading mail by {rules} {noun}")
+                let marked: usize = self.0.marks.iter().map(|m| m.message_count()).sum();
+                match marked {
+                    0 => format!("reading mail by {rules} {noun}"),
+                    1 => format!("reading mail by {rules} {noun} and 1 marked message"),
+                    n => format!("reading mail by {rules} {noun} and {n} marked messages"),
+                }
             }
         }
     }
@@ -93,6 +102,7 @@ impl Approvable for ApprovedAccount {
             username: String::new(),
             auth: AuthMethod::AppPassword,
             oauth_client_id: None,
+            oauth_tenant: None,
             authserv_ids: Vec::new(),
         })
     }
@@ -109,6 +119,30 @@ impl Approvable for ApprovedAccount {
             "signing in to the mailbox {} on {}:{}",
             self.0.username, self.0.host, self.0.port
         )
+    }
+}
+
+/// Включён ли кэш заголовков писем ([`crate::cache`]). Минимальное значение — выключен;
+/// включение — расширение: в кэше заголовки и тех писем, что скрыты от агента.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApprovedCache(pub bool);
+
+impl Approvable for ApprovedCache {
+    fn minimal() -> Self {
+        Self(false)
+    }
+
+    fn widens(&self, previous: &Self) -> bool {
+        self.0 && !previous.0
+    }
+
+    fn summary(&self) -> String {
+        if self.0 {
+            "a local cache of message headers, including messages hidden from the agent,".into()
+        } else {
+            "no header cache".into()
+        }
     }
 }
 
@@ -231,12 +265,55 @@ fn save<T: Approvable>(
     }
 }
 
-/// Удаляет одобренные политику и настройки ящика профиля (при удалении профиля), а на
+/// Одобрен ли кэш заголовков профиля. Нет записи — выключен; ошибка — хранилище недоступно
+/// или запись не разбирается (тогда кэш тоже не используется).
+pub fn load_header_cache(profile: &str) -> anyhow::Result<bool> {
+    let store = platform_policy_store(BIN, CACHE_KIND).map_err(|err| anyhow!(err))?;
+    load_header_cache_with(&store, profile)
+}
+
+/// [`load_header_cache`] из явного хранилища.
+pub fn load_header_cache_with(store: &dyn PolicyStore, profile: &str) -> anyhow::Result<bool> {
+    let value = read_policy::<ApprovedCache>(store, profile).map_err(|err| {
+        anyhow!("cannot read whether the header cache of profile `{profile}` is approved: {err}")
+    })?;
+    Ok(value.is_some_and(|cache| cache.0))
+}
+
+/// Включает или выключает кэш заголовков; включение — после подтверждения владельца,
+/// выключение — без запроса.
+pub fn save_header_cache(profile: &str, enabled: bool) -> anyhow::Result<Saved> {
+    let store = platform_policy_store(BIN, CACHE_KIND).map_err(|err| anyhow!(err))?;
+    let presence = platform_presence();
+    save_header_cache_with(&store, presence.as_deref(), profile, enabled)
+}
+
+/// [`save_header_cache`] с явными хранилищем и подтверждением.
+pub fn save_header_cache_with(
+    store: &dyn PolicyStore,
+    presence: Option<&dyn Presence>,
+    profile: &str,
+    enabled: bool,
+) -> anyhow::Result<Saved> {
+    save(
+        store,
+        presence,
+        profile,
+        &ApprovedCache(enabled),
+        "header cache setting",
+    )
+}
+
+/// Удаляет одобренные политику, настройки ящика и кэш профиля (при удалении профиля), а на
 /// macOS — и одобренные права (`mail-mcp.access`, каталоги `allow_path`).
 pub fn remove(profile: &str) -> anyhow::Result<()> {
     let policy = platform_policy_store(BIN, POLICY_KIND).map_err(|err| anyhow!(err))?;
     let account = platform_policy_store(BIN, ACCOUNT_KIND).map_err(|err| anyhow!(err))?;
+    let cache = platform_policy_store(BIN, CACHE_KIND).map_err(|err| anyhow!(err))?;
     remove_with(&policy, &account, profile)?;
+    cache.remove(profile).map_err(|err| {
+        anyhow!("failed to remove the approved header cache setting of profile `{profile}`: {err}")
+    })?;
     if let Some(access) = mcp_kit::approval::platform_store(BIN) {
         access.remove(profile).map_err(|err| {
             anyhow!("failed to remove the approved access of profile `{profile}`: {err}")
@@ -305,6 +382,7 @@ mod tests {
             username: "me@example.com".into(),
             auth: AuthMethod::AppPassword,
             oauth_client_id: None,
+            oauth_tenant: None,
             authserv_ids: vec![],
         }
     }
@@ -378,6 +456,45 @@ mod tests {
         let err = save_policy_with(&store, Some(&deny), "work", &all()).unwrap_err();
         assert!(err.to_string().contains("previous policy"), "{err}");
         assert_eq!(load_policy_with(&store, "work").value, before);
+    }
+
+    #[test]
+    fn a_new_mark_asks_the_owner_and_removing_it_does_not() {
+        use mail_mcp_core::policy::{Mark, MarkKind, MarkedMessage};
+        let store = MemoryPolicyStore::default();
+        let mut marked = Policy::default();
+        marked.marks.push(Mark {
+            id: "mark-1".into(),
+            kind: MarkKind::Message,
+            label: "Plan".into(),
+            thread_root: None,
+            messages: vec![MarkedMessage {
+                message_id: "a@example.com".into(),
+                folder: "INBOX".into(),
+                uid_validity: 1,
+                uid: 1,
+            }],
+            follow_replies: false,
+            created: 0,
+        });
+        let allow = FakePresence::new(true);
+        assert_eq!(
+            save_policy_with(&store, Some(&allow), "work", &marked).unwrap(),
+            Saved::AfterPrompt
+        );
+        assert_eq!(
+            allow.reason.borrow().as_str(),
+            "allow reading mail by 0 rules and 1 marked message for mail-mcp profile \"work\""
+        );
+        assert_eq!(load_policy_with(&store, "work").value, marked);
+        let deny = FakePresence::new(false);
+        assert_eq!(
+            save_policy_with(&store, Some(&deny), "work", &Policy::default()).unwrap(),
+            Saved::WithoutPrompt
+        );
+        assert_eq!(deny.asked.get(), 0);
+        assert!(save_policy_with(&store, Some(&deny), "work", &marked).is_err());
+        assert_eq!(load_policy_with(&store, "work").value, Policy::default());
     }
 
     #[test]
@@ -464,7 +581,14 @@ mod tests {
         };
         let err = save_account_with(&store, Some(&deny), "work", &other).unwrap_err();
         assert!(err.to_string().contains("mailbox settings"), "{err}");
-        assert_eq!(deny.asked.get(), 2);
+        // Арендатор Microsoft решает, какой каталог выдаст токен: тоже расширение.
+        let tenant = AccountConfig {
+            provider: Provider::Outlook,
+            oauth_tenant: Some("contoso.onmicrosoft.com".into()),
+            ..first.clone()
+        };
+        assert!(save_account_with(&store, Some(&deny), "work", &tenant).is_err());
+        assert_eq!(deny.asked.get(), 3);
         assert_eq!(load_account_with(&store, "work").unwrap(), Some(first));
 
         // Пустой ящик — не расширение и читается как «не настроен».
@@ -489,6 +613,34 @@ mod tests {
             .borrow_mut()
             .insert("work".into(), "not json".into());
         assert!(load_account_with(&store, "work").is_err());
+    }
+
+    #[test]
+    fn header_cache_needs_approval_to_turn_on() {
+        let store = MemoryPolicyStore::default();
+        assert!(!load_header_cache_with(&store, "work").unwrap());
+        let deny = FakePresence::new(false);
+        assert!(save_header_cache_with(&store, Some(&deny), "work", true).is_err());
+        assert!(!load_header_cache_with(&store, "work").unwrap());
+        let allow = FakePresence::new(true);
+        assert_eq!(
+            save_header_cache_with(&store, Some(&allow), "work", true).unwrap(),
+            Saved::AfterPrompt
+        );
+        assert!(load_header_cache_with(&store, "work").unwrap());
+        // Повторное включение и выключение — без запроса.
+        assert_eq!(
+            save_header_cache_with(&store, Some(&deny), "work", true).unwrap(),
+            Saved::WithoutPrompt
+        );
+        assert_eq!(
+            save_header_cache_with(&store, Some(&deny), "work", false).unwrap(),
+            Saved::WithoutPrompt
+        );
+        assert!(!load_header_cache_with(&store, "work").unwrap());
+        // Запись, вписанная в обход TUI и не разбираемая, — ошибка, кэш не используется.
+        store.items.borrow_mut().insert("work".into(), "yes".into());
+        assert!(load_header_cache_with(&store, "work").is_err());
     }
 
     #[test]

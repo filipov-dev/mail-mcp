@@ -1,9 +1,11 @@
 //! Движок правил: решение о письме, проверка расширения политики, ошибки и предупреждения.
 
 use mail_api::message::{Address, HeaderFields, MessageHeaders, MessageRef};
+use mail_mcp_core::policy::marks::{message_mark, next_mark_id, thread_mark};
 use mail_mcp_core::policy::{
-    Condition, Decision, Field, MessageContext, Mode, Op, Policy, PolicyWarning, ProblemKind,
-    Reason, Rule, RuleWarning, evaluate, widens,
+    Condition, Decision, Field, Mark, MarkKind, MarkProblem, MarkWarning, MarkedMessage,
+    MessageContext, MessageText, Mode, Op, Policy, PolicyWarning, ProblemKind, Reason, Rule,
+    RuleWarning, evaluate, evaluate_with_text, needs_text, regex_error, widens,
 };
 
 // --- Построители -------------------------------------------------------------------------
@@ -90,6 +92,20 @@ impl Mail {
     fn allowed(&self, policy: &Policy) -> bool {
         self.decide(policy).allowed
     }
+    fn context(&self) -> MessageContext<'_> {
+        MessageContext {
+            headers: &self.headers,
+            delimiter: self.delimiter,
+            sender_verified: self.verified,
+        }
+    }
+    fn needs_text(&self, policy: &Policy) -> bool {
+        needs_text(policy, &self.context())
+    }
+    /// Решение с текстом письма (полным).
+    fn with_text(&self, policy: &Policy, text: &str) -> Decision {
+        evaluate_with_text(policy, &self.context(), &MessageText::new(text, true))
+    }
 }
 
 fn cond(field: Field, op: Op, values: &[&str]) -> Condition {
@@ -108,6 +124,14 @@ fn is(field: Field, values: &[&str]) -> Condition {
 
 fn not(field: Field, values: &[&str]) -> Condition {
     cond(field, Op::NotMatches, values)
+}
+
+fn re(values: &[&str]) -> Condition {
+    cond(Field::Subject, Op::MatchesRegex, values)
+}
+
+fn not_re(values: &[&str]) -> Condition {
+    cond(Field::Subject, Op::NotMatchesRegex, values)
 }
 
 fn verified(mut c: Condition) -> Condition {
@@ -938,4 +962,680 @@ fn policy_warnings() {
         ]
     );
     assert_eq!(Policy::default().warnings(), vec![]);
+}
+
+// --- Регулярные выражения в теме ---------------------------------------------------------
+
+#[test]
+fn subject_regex_matches() {
+    let policy = one(vec![re(&[r"^invoice\s+#\d+$", r"счёт\s+№\d+"])]);
+    assert!(mail().subject("Invoice #42").allowed(&policy));
+    assert!(mail().subject("INVOICE   #7").allowed(&policy));
+    assert!(mail().subject("Ваш СЧЁТ №15 готов").allowed(&policy));
+    // Префиксы ответа не срезаются: выражение проверяет тему как есть.
+    assert!(!mail().subject("Re: Invoice #42").allowed(&policy));
+    assert!(!mail().subject("Invoice #42 and more").allowed(&policy));
+    // «ё» и «е» в выражении различаются, нормализации нет.
+    assert!(!mail().subject("Счет №15").allowed(&policy));
+    assert!(!mail().allowed(&policy));
+
+    let case = one(vec![re(&["(?-i)Invoice"])]);
+    assert!(mail().subject("Invoice").allowed(&case));
+    assert!(!mail().subject("invoice").allowed(&case));
+}
+
+#[test]
+fn subject_regex_not_matches() {
+    let policy = one(vec![
+        is(Field::Folder, &["INBOX"]),
+        not_re(&[r"\b(code|код)\b", r"\d{6}"]),
+    ]);
+    assert!(mail().subject("Weekly report").allowed(&policy));
+    assert!(!mail().subject("Your code is ready").allowed(&policy));
+    assert!(!mail().subject("Login 123456").allowed(&policy));
+    assert!(mail().subject("Codes of conduct").allowed(&policy));
+    // Пустая тема не совпадает с выражениями: исключение выполнено.
+    assert!(mail().allowed(&policy));
+}
+
+#[test]
+fn invalid_regex_never_holds() {
+    for c in [
+        re(&["(unclosed"]),
+        not_re(&["(unclosed"]),
+        re(&[r"\w{300}\w{300}"]),
+        not_re(&[" "]),
+        re(&[&"a".repeat(400)]),
+        cond(Field::Sender, Op::MatchesRegex, &["example"]),
+        cond(Field::Folder, Op::NotMatchesRegex, &["Spam"]),
+        cond(Field::Text, Op::MatchesRegex, &["x"]),
+    ] {
+        let policy = one(vec![is(Field::Folder, &["INBOX"]), c.clone()]);
+        let message = mail().from("a@example.com").subject("x");
+        assert!(!message.allowed(&policy), "{c:?}");
+        assert!(!message.needs_text(&policy), "{c:?}");
+    }
+    // Негодное выражение среди годных не мешает им.
+    let policy = one(vec![re(&["(", "^ok$"])]);
+    assert!(mail().subject("ok").allowed(&policy));
+}
+
+#[test]
+fn widens_regex_only_by_identical_expressions() {
+    let a = one(vec![re(&["^a"])]);
+    let ab = one(vec![re(&["^a", "^b"])]);
+    assert!(!widens(&a, &a.clone()));
+    assert!(!widens(&ab, &a));
+    assert!(widens(&a, &ab));
+    // Любая правка выражения — расширение, даже если оно «уже».
+    assert!(widens(&a, &one(vec![re(&["^ab"])])));
+    assert!(widens(&a, &one(vec![re(&["^A"])])));
+    // Выражение и слова темы не сравниваются.
+    assert!(widens(&one(vec![is(Field::Subject, &["a"])]), &a));
+    assert!(widens(&a, &one(vec![is(Field::Subject, &["a"])])));
+
+    let ex = one(vec![is(Field::Folder, &["INBOX"]), not_re(&["code"])]);
+    let more = one(vec![
+        is(Field::Folder, &["INBOX"]),
+        not_re(&["code", "пароль"]),
+    ]);
+    assert!(!widens(&ex, &more));
+    assert!(widens(&more, &ex));
+    assert!(widens(
+        &ex,
+        &one(vec![is(Field::Folder, &["INBOX"]), not_re(&["cod"])])
+    ));
+    // Правило только с ошибочными выражениями ничего не разрешает: и не расширяет, и не
+    // покрывает годное.
+    let bad = one(vec![re(&["("])]);
+    assert!(!widens(&a, &bad));
+    assert!(widens(&bad, &a));
+}
+
+#[test]
+fn validate_regex() {
+    let policy = rules(vec![
+        rule("a", vec![re(&[r"^invoice \d+$"]), not_re(&["code"])]),
+        rule("b", vec![re(&["(unclosed", "ok", r"\w{300}\w{300}"])]),
+        rule(
+            "c",
+            vec![cond(Field::Sender, Op::MatchesRegex, &["(", "x"])],
+        ),
+        rule("d", vec![re(&[&"a".repeat(400)])]),
+    ]);
+    let problems: Vec<_> = policy
+        .validate()
+        .into_iter()
+        .map(|p| (p.rule, p.value, p.kind))
+        .collect();
+    assert_eq!(
+        problems,
+        vec![
+            (Some(1), Some(0), ProblemKind::InvalidRegex),
+            (Some(1), Some(2), ProblemKind::InvalidRegex),
+            (Some(2), None, ProblemKind::RegexNotSubject),
+            (Some(3), Some(0), ProblemKind::ValueTooLong),
+        ]
+    );
+    assert_eq!(
+        regex_error("(unclosed").as_deref(),
+        Some("invalid regular expression: unclosed group")
+    );
+    assert_eq!(
+        regex_error(r"\w{300}\w{300}").as_deref(),
+        Some("the regular expression is too large")
+    );
+    assert_eq!(regex_error(r"^ok\d+$"), None);
+    // Выражение по теме — поле, которое задаёт отправитель.
+    assert_eq!(
+        r(vec![re(&["^x"])]).warnings(),
+        vec![RuleWarning::SenderControlledOnly]
+    );
+}
+
+#[test]
+fn policy_json_format() {
+    let policy = rules(vec![rule(
+        "a",
+        vec![
+            re(&["^x"]),
+            not(Field::Text, &["пароль"]),
+            is(Field::Folder, &["INBOX"]),
+        ],
+    )]);
+    let json = serde_json::to_value(&policy).unwrap();
+    assert_eq!(json["format"], 1);
+    let conditions = &json["rules"][0]["conditions"];
+    assert_eq!(conditions[0]["field"], "subject");
+    assert_eq!(conditions[0]["op"], "matches_regex");
+    assert_eq!(conditions[1]["field"], "text");
+    assert_eq!(conditions[1]["op"], "not_matches");
+    let back: Policy = serde_json::from_value(json).unwrap();
+    assert_eq!(back, policy);
+    // Политика старого вида читается как раньше.
+    let old: Policy = serde_json::from_str(
+        r#"{"format":1,"mode":"rules","rules":[{"id":"a","name":"A","conditions":[
+            {"field":"subject","op":"not_matches","values":["x"]}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(old.rules[0].conditions[0].op, Op::NotMatches);
+    // Незнакомая проверка или поле — ошибка разбора, а не тихо другое условие: старая
+    // версия программы на новой политике так же откажется и возьмёт минимальную.
+    for unknown in [
+        r#"{"rules":[{"id":"a","name":"A","conditions":[{"field":"subject","op":"fuzzy","values":["x"]}]}]}"#,
+        r#"{"rules":[{"id":"a","name":"A","conditions":[{"field":"body","op":"matches","values":["x"]}]}]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Policy>(unknown).is_err(),
+            "{unknown}"
+        );
+    }
+}
+
+// --- Текст письма ------------------------------------------------------------------------
+
+#[test]
+fn text_condition_needs_the_text_only_after_other_conditions() {
+    let policy = one(vec![
+        verified(is(Field::Sender, &["example.com"])),
+        is(Field::Text, &["акт сверки"]),
+    ]);
+    let good = mail().from("a@example.com").verified();
+    // Без текста правило не выполняется: решение по заголовкам — скрыто.
+    assert!(!good.allowed(&policy));
+    assert!(good.needs_text(&policy));
+    assert!(
+        good.with_text(&policy, "Высылаю Акт  сверки за май.")
+            .allowed
+    );
+    assert!(!good.with_text(&policy, "Высылаю акт и сверки").allowed);
+    assert!(!good.with_text(&policy, "").allowed);
+    // Остальные условия не выполнены — текст не нужен и не помогает.
+    let stranger = mail().from("a@example.org").verified();
+    assert!(!stranger.needs_text(&policy));
+    assert!(!stranger.with_text(&policy, "акт сверки").allowed);
+    let unverified = mail().from("a@example.com");
+    assert!(!unverified.needs_text(&policy));
+}
+
+#[test]
+fn text_is_not_needed_when_headers_already_allow() {
+    let policy = rules(vec![
+        rule(
+            "text",
+            vec![is(Field::Folder, &["INBOX"]), is(Field::Text, &["отчёт"])],
+        ),
+        rule("folder", vec![is(Field::Folder, &["INBOX"])]),
+    ]);
+    let message = mail();
+    assert!(message.allowed(&policy));
+    assert!(!message.needs_text(&policy));
+    assert_eq!(
+        message.decide(&policy).reason,
+        Reason::Rule {
+            id: "folder".into(),
+            name: "rule folder".into(),
+        }
+    );
+    // С текстом причина — первое подошедшее по порядку правило.
+    let only_text = one(vec![
+        is(Field::Folder, &["INBOX"]),
+        is(Field::Text, &["отчёт"]),
+    ]);
+    assert_eq!(
+        message.with_text(&only_text, "Отчет готов").reason,
+        Reason::Rule {
+            id: "r".into(),
+            name: "rule r".into(),
+        }
+    );
+    // «Можно всё» текст не требует.
+    let all = Policy {
+        mode: Mode::All,
+        ..only_text.clone()
+    };
+    assert!(!message.needs_text(&all));
+    // Выключенное правило текст не требует.
+    let off = rules(vec![disabled(rule(
+        "t",
+        vec![is(Field::Folder, &["INBOX"]), is(Field::Text, &["x"])],
+    ))]);
+    assert!(!message.needs_text(&off));
+    // Правило с негодным условием не может выполниться — текст не нужен.
+    let broken = one(vec![is(Field::Text, &["x"]), is(Field::Sender, &["a@"])]);
+    assert!(!message.needs_text(&broken));
+}
+
+#[test]
+fn text_words_follow_subject_rules() {
+    let policy = one(vec![
+        is(Field::Folder, &["INBOX"]),
+        is(Field::Text, &["счёт"]),
+    ]);
+    let m = mail();
+    assert!(m.with_text(&policy, "Ваш СЧЕТ готов").allowed);
+    assert!(m.with_text(&policy, "ＳＣＨ счёт-фактура").allowed);
+    assert!(!m.with_text(&policy, "Счётчик и пересчёт").allowed);
+    // В тексте префиксы ответа не срезаются (это не тема).
+    let re = one(vec![
+        is(Field::Folder, &["INBOX"]),
+        is(Field::Text, &["re"]),
+    ]);
+    assert!(m.with_text(&re, "Re: hello").allowed);
+}
+
+#[test]
+fn text_not_contains_needs_the_whole_text() {
+    let policy = one(vec![
+        is(Field::Folder, &["INBOX"]),
+        not(Field::Text, &["пароль", "password"]),
+    ]);
+    let m = mail();
+    assert!(m.needs_text(&policy));
+    assert!(m.with_text(&policy, "Отчёт за май").allowed);
+    assert!(!m.with_text(&policy, "Ваш пароль: 123").allowed);
+    assert!(m.with_text(&policy, "").allowed);
+    // Текст неполный (письмо обрезано или не разобралось): «не содержит» не доказано.
+    let partial = MessageText::new("Отчёт за май", false);
+    assert!(!evaluate_with_text(&policy, &m.context(), &partial).allowed);
+    let unreadable = MessageText::default();
+    assert!(!evaluate_with_text(&policy, &m.context(), &unreadable).allowed);
+    assert!(!unreadable.is_complete());
+    // А «содержит» по неполному тексту доказано.
+    let contains = one(vec![
+        is(Field::Folder, &["INBOX"]),
+        is(Field::Text, &["май"]),
+    ]);
+    assert!(evaluate_with_text(&contains, &m.context(), &partial).allowed);
+}
+
+#[test]
+fn text_from_message_bytes() {
+    let raw = b"From: a@example.com\r\nSubject: x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello Report\r\n";
+    let text = MessageText::from_message(raw, false);
+    assert!(text.is_complete());
+    let policy = one(vec![
+        is(Field::Folder, &["INBOX"]),
+        is(Field::Text, &["report"]),
+    ]);
+    assert!(evaluate_with_text(&policy, &mail().context(), &text).allowed);
+    // Обрезанное письмо — неполный текст.
+    assert!(!MessageText::from_message(raw, true).is_complete());
+    // Debug не показывает слова текста.
+    assert!(!format!("{text:?}").contains("Report"));
+}
+
+#[test]
+fn widens_text_like_subject() {
+    let word = one(vec![is(Field::Text, &["счёт"])]);
+    let phrase = one(vec![is(Field::Text, &["счёт за март"])]);
+    assert!(!widens(&word, &phrase));
+    assert!(widens(&phrase, &word));
+    // Текст и тема — разные поля.
+    assert!(widens(&word, &one(vec![is(Field::Subject, &["счёт"])])));
+    assert!(widens(&one(vec![is(Field::Subject, &["счёт"])]), &word));
+    let ex = one(vec![
+        is(Field::Folder, &["Work"]),
+        not(Field::Text, &["код"]),
+    ]);
+    let fewer = one(vec![is(Field::Folder, &["Work"])]);
+    assert!(widens(&ex, &fewer));
+    assert!(!widens(&fewer, &ex));
+    assert!(!widens(
+        &ex,
+        &one(vec![
+            is(Field::Folder, &["Work"]),
+            not(Field::Text, &["код", "пароль"])
+        ])
+    ));
+}
+
+#[test]
+fn validate_and_warn_text() {
+    let policy = rules(vec![
+        rule("a", vec![is(Field::Text, &["акт сверки"])]),
+        rule("b", vec![is(Field::Text, &["..."])]),
+        rule("c", vec![verified(is(Field::Text, &["x"]))]),
+    ]);
+    assert_eq!(
+        kinds(&policy),
+        vec![
+            ProblemKind::InvalidValue,
+            ProblemKind::RequireVerifiedNotSender
+        ]
+    );
+    // Текст задаёт отправитель: не надёжное условие.
+    assert_eq!(
+        r(vec![is(Field::Text, &["x"])]).warnings(),
+        vec![RuleWarning::SenderControlledOnly]
+    );
+    assert_eq!(
+        r(vec![is(Field::Text, &["x"]), is(Field::Folder, &["Work"])]).warnings(),
+        vec![]
+    );
+}
+
+// --- Ручные отметки ----------------------------------------------------------------------
+
+impl Mail {
+    fn at(mut self, folder: &str, uid_validity: u32, uid: u32) -> Self {
+        self.headers.id = MessageRef {
+            folder: folder.into(),
+            uid_validity,
+            uid,
+        };
+        self
+    }
+    fn message_id(mut self, id: &str) -> Self {
+        self.headers.fields.message_id = Some(id.into());
+        self
+    }
+    fn replying_to(mut self, ids: &[&str]) -> Self {
+        self.headers.fields.references = ids.iter().map(|i| i.to_string()).collect();
+        self.headers.fields.in_reply_to = ids.last().map(|i| i.to_string()).into_iter().collect();
+        self
+    }
+}
+
+fn marked(message_id: &str, folder: &str, uid: u32) -> MarkedMessage {
+    MarkedMessage {
+        message_id: message_id.into(),
+        folder: folder.into(),
+        uid_validity: 1,
+        uid,
+    }
+}
+
+fn mark(id: &str, kind: MarkKind, messages: Vec<MarkedMessage>) -> Mark {
+    Mark {
+        id: id.into(),
+        kind,
+        label: format!("label {id}"),
+        thread_root: messages.first().map(|m| m.message_id.clone()),
+        messages,
+        follow_replies: false,
+        created: 0,
+    }
+}
+
+fn with_marks(marks: Vec<Mark>) -> Policy {
+    Policy {
+        marks,
+        ..Policy::default()
+    }
+}
+
+#[test]
+fn marked_message_is_allowed_by_place_and_message_id() {
+    let policy = with_marks(vec![mark(
+        "mark-1",
+        MarkKind::Message,
+        vec![marked("a@example.com", "INBOX", 5)],
+    )]);
+    let original = mail().at("INBOX", 1, 5).message_id("a@example.com");
+    assert_eq!(
+        original.decide(&policy),
+        Decision {
+            allowed: true,
+            reason: Reason::Mark {
+                id: "mark-1".into(),
+                label: "label mark-1".into()
+            }
+        }
+    );
+    // `INBOX` — без учёта регистра, как в IMAP.
+    assert!(
+        mail()
+            .at("inbox", 1, 5)
+            .message_id("a@example.com")
+            .allowed(&policy)
+    );
+    // Подделка: тот же Message-ID у другого письма (другой UID) не проходит.
+    assert!(
+        !mail()
+            .at("INBOX", 1, 6)
+            .message_id("a@example.com")
+            .allowed(&policy)
+    );
+    // Другая папка, сменившийся UIDVALIDITY, другой или пустой Message-ID — тоже.
+    assert!(
+        !mail()
+            .at("Archive", 1, 5)
+            .message_id("a@example.com")
+            .allowed(&policy)
+    );
+    assert!(
+        !mail()
+            .at("INBOX", 2, 5)
+            .message_id("a@example.com")
+            .allowed(&policy)
+    );
+    assert!(
+        !mail()
+            .at("INBOX", 1, 5)
+            .message_id("b@example.com")
+            .allowed(&policy)
+    );
+    assert!(!mail().at("INBOX", 1, 5).allowed(&policy));
+    // «Можно всё» — причина прежняя.
+    let all = Policy {
+        mode: Mode::All,
+        ..policy
+    };
+    assert_eq!(original.decide(&all).reason, Reason::AllMode);
+}
+
+#[test]
+fn rules_come_first_in_the_reason() {
+    let mut policy = with_marks(vec![mark(
+        "mark-1",
+        MarkKind::Message,
+        vec![marked("a@example.com", "INBOX", 5)],
+    )]);
+    policy
+        .rules
+        .push(rule("inbox", vec![is(Field::Folder, &["INBOX"])]));
+    let decision = mail()
+        .at("INBOX", 1, 5)
+        .message_id("a@example.com")
+        .decide(&policy);
+    assert!(matches!(decision.reason, Reason::Rule { .. }));
+}
+
+#[test]
+fn thread_mark_does_not_follow_new_replies_by_default() {
+    let mut thread = mark(
+        "mark-1",
+        MarkKind::Thread,
+        vec![
+            marked("a@example.com", "INBOX", 1),
+            marked("b@example.com", "INBOX", 2),
+        ],
+    );
+    let reply = mail()
+        .at("INBOX", 1, 9)
+        .message_id("new@example.org")
+        .replying_to(&["a@example.com", "b@example.com"]);
+    assert!(!reply.allowed(&with_marks(vec![thread.clone()])));
+    // С флагом — ответ в папке отметки виден, в другой папке — нет.
+    thread.follow_replies = true;
+    let policy = with_marks(vec![thread]);
+    assert!(reply.allowed(&policy));
+    assert!(!reply.clone().at("Spam", 1, 9).allowed(&policy));
+    assert!(
+        !mail()
+            .at("INBOX", 1, 10)
+            .message_id("other@example.org")
+            .replying_to(&["x@example.net"])
+            .allowed(&policy)
+    );
+    assert_eq!(
+        policy.warnings(),
+        [PolicyWarning::Mark {
+            mark: 0,
+            label: "label mark-1".into(),
+            warning: MarkWarning::FollowsReplies
+        }]
+    );
+}
+
+#[test]
+fn building_marks_binds_messages_to_their_place() {
+    let original = mail()
+        .at("INBOX", 3, 7)
+        .message_id("b@example.com")
+        .subject("Re: Plan")
+        .replying_to(&["a@example.com"]);
+    let single = message_mark("mark-1".into(), &original.headers, 42).unwrap();
+    assert_eq!(
+        single.messages,
+        [MarkedMessage {
+            message_id: "b@example.com".into(),
+            folder: "INBOX".into(),
+            uid_validity: 3,
+            uid: 7,
+        }]
+    );
+    assert_eq!(single.label, "Re: Plan");
+    assert!(message_mark("mark-1".into(), &mail().headers, 0).is_none());
+
+    let root = mail().at("Sent", 3, 1).message_id("a@example.com");
+    let unrelated = mail().at("INBOX", 3, 8).message_id("z@example.net");
+    let no_id = mail().at("INBOX", 3, 9).replying_to(&["a@example.com"]);
+    let (thread, skipped) = thread_mark(
+        "mark-2".into(),
+        &original.headers,
+        &[
+            root.headers.clone(),
+            unrelated.headers.clone(),
+            no_id.headers.clone(),
+            original.headers.clone(),
+        ],
+        0,
+    )
+    .unwrap();
+    // Корень цепочки — первый из References.
+    assert_eq!(thread.thread_root.as_deref(), Some("a@example.com"));
+    assert_eq!(skipped, 1);
+    let places: Vec<(&str, u32)> = thread
+        .messages
+        .iter()
+        .map(|m| (m.folder.as_str(), m.uid))
+        .collect();
+    assert_eq!(places, [("INBOX", 7), ("Sent", 1)]);
+
+    // Gmail: цепочка по X-GM-THRID.
+    let mut gmail = original.clone();
+    gmail.headers.thread_id = Some("t1".into());
+    let mut copy = mail()
+        .at("[Gmail]/All Mail", 4, 70)
+        .message_id("b@example.com");
+    copy.headers.thread_id = Some("t1".into());
+    let (thread, _) = thread_mark(
+        "mark-3".into(),
+        &gmail.headers,
+        &[copy.headers.clone(), root.headers.clone()],
+        0,
+    )
+    .unwrap();
+    assert_eq!(thread.messages.len(), 2);
+    assert_eq!(thread.message_count(), 1);
+
+    assert_eq!(next_mark_id(&[single, thread]), "mark-4");
+}
+
+#[test]
+fn widens_with_marks() {
+    let one = mark(
+        "mark-1",
+        MarkKind::Thread,
+        vec![marked("a@example.com", "INBOX", 1)],
+    );
+    let base = with_marks(vec![one.clone()]);
+    assert!(widens(&Policy::default(), &base));
+    assert!(!widens(&base, &base));
+    // Снятие отметки — сужение; из «Можно всё» — тоже.
+    assert!(!widens(&base, &Policy::default()));
+    let all = Policy {
+        mode: Mode::All,
+        ..Policy::default()
+    };
+    assert!(!widens(&all, &base));
+    // Другое место того же Message-ID — новое письмо.
+    let moved = with_marks(vec![mark(
+        "mark-1",
+        MarkKind::Thread,
+        vec![marked("a@example.com", "INBOX", 2)],
+    )]);
+    assert!(widens(&base, &moved));
+    // Подпись и время отметки на доступ не влияют.
+    let mut relabeled = one.clone();
+    relabeled.label = "other".into();
+    relabeled.created = 99;
+    relabeled.id = "mark-7".into();
+    assert!(!widens(&base, &with_marks(vec![relabeled])));
+    // Новые ответы — расширение, их выключение — нет.
+    let mut follows = one;
+    follows.follow_replies = true;
+    let following = with_marks(vec![follows.clone()]);
+    assert!(widens(&base, &following));
+    assert!(!widens(&following, &base));
+    assert!(!widens(&following, &following));
+    let mut wider = follows;
+    wider.messages.push(marked("b@example.com", "Sent", 3));
+    assert!(widens(&following, &with_marks(vec![wider])));
+}
+
+#[test]
+fn mark_problems() {
+    let good = mark(
+        "mark-1",
+        MarkKind::Message,
+        vec![marked("a@example.com", "INBOX", 1)],
+    );
+    assert!(with_marks(vec![good.clone()]).validate().is_empty());
+    let mut empty = good.clone();
+    empty.messages.clear();
+    let mut bad = good.clone();
+    bad.id = "mark-2".into();
+    bad.messages[0].uid = 0;
+    bad.follow_replies = true;
+    let problems = with_marks(vec![good.clone(), good, empty, bad]).validate();
+    let kinds: Vec<(Option<usize>, ProblemKind)> =
+        problems.iter().map(|p| (p.mark, p.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (Some(1), ProblemKind::Mark(MarkProblem::DuplicateId)),
+            (Some(2), ProblemKind::Mark(MarkProblem::DuplicateId)),
+            (Some(2), ProblemKind::Mark(MarkProblem::NoMessages)),
+            (Some(3), ProblemKind::Mark(MarkProblem::BadMessage)),
+            (
+                Some(3),
+                ProblemKind::Mark(MarkProblem::FollowRepliesNotThread)
+            ),
+        ]
+    );
+    assert_eq!(
+        problems[2].to_string(),
+        "mark 3: the mark has no messages and allows nothing"
+    );
+}
+
+#[test]
+fn marks_are_stored_only_when_present() {
+    let json = serde_json::to_string(&Policy::default()).unwrap();
+    assert!(!json.contains("marks"), "{json}");
+    // Политика прежнего формата (без отметок) читается.
+    let old: Policy = serde_json::from_str(r#"{"format":1,"mode":"rules","rules":[]}"#).unwrap();
+    assert!(old.marks.is_empty());
+    let policy = with_marks(vec![mark(
+        "mark-1",
+        MarkKind::Thread,
+        vec![marked("a@example.com", "INBOX", 1)],
+    )]);
+    let json = serde_json::to_string(&policy).unwrap();
+    assert!(json.contains(r#""kind":"thread""#), "{json}");
+    assert!(!json.contains("follow_replies"), "{json}");
+    assert_eq!(serde_json::from_str::<Policy>(&json).unwrap(), policy);
 }

@@ -146,6 +146,7 @@ fn from_account_checks_profile() {
         username: "user@yandex.ru".into(),
         auth: AuthMethod::OAuth,
         oauth_client_id: Some("yandex-client".into()),
+        oauth_tenant: None,
         authserv_ids: Vec::new(),
     };
     assert!(OAuthAuth::from_account(store.clone(), "p", &account).is_ok());

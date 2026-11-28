@@ -70,8 +70,8 @@ impl OAuthAuth {
         })
     }
 
-    /// Вход для ящика профиля с [`AuthMethod::OAuth`]: настройки провайдера и client ID из
-    /// профиля.
+    /// Вход для ящика профиля с [`AuthMethod::OAuth`]: настройки провайдера (для Microsoft —
+    /// с арендатором ящика) и client ID из профиля.
     pub fn from_account(
         store: Arc<dyn CredentialStore>,
         profile: &str,
@@ -82,7 +82,7 @@ impl OAuthAuth {
                 "profile `{profile}` does not sign in with OAuth"
             )));
         }
-        let settings = OAuthSettings::for_provider(account.provider).ok_or_else(|| {
+        let settings = OAuthSettings::for_account(account)?.ok_or_else(|| {
             MailError::Config(format!(
                 "profile `{profile}`: the mail provider has no OAuth sign-in; use an app password"
             ))

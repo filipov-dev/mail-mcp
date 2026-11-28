@@ -108,6 +108,8 @@ pub struct Script {
     pub passwords: Vec<String>,
     pub tokens: Vec<String>,
     pub folders: Vec<FakeFolder>,
+    /// `UID SEARCH` с этим ключом отклоняется (`BAD`), как на сервере, который его не знает.
+    pub rejected_search_key: Option<String>,
 }
 
 impl Default for Script {
@@ -118,6 +120,7 @@ impl Default for Script {
             passwords: vec!["secret".into()],
             tokens: vec!["token".into()],
             folders: vec![FakeFolder::new("INBOX", "\\HasNoChildren", 7)],
+            rejected_search_key: None,
         }
     }
 }
@@ -547,6 +550,19 @@ async fn serve(stream: TlsStream<TcpStream>, shared: Arc<Mutex<Shared>>) -> std:
                     .and_then(|name| shared.script.folders.iter().find(|f| f.wire_name == *name))
                 {
                     None => out.extend(format!("{tag} BAD no mailbox selected\r\n").bytes()),
+                    Some(_)
+                        if shared
+                            .script
+                            .rejected_search_key
+                            .as_ref()
+                            .is_some_and(|key| {
+                                split_parens(args)
+                                    .iter()
+                                    .any(|t| t.eq_ignore_ascii_case(key))
+                            }) =>
+                    {
+                        out.extend(format!("{tag} BAD unsupported search key\r\n").bytes());
+                    }
                     Some(folder) => match search(folder, &args[1.min(args.len())..]) {
                         Ok(uids) => {
                             let list: Vec<String> = uids.iter().map(u32::to_string).collect();
@@ -609,65 +625,143 @@ fn contains(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-fn search(folder: &FakeFolder, keys: &[String]) -> Result<Vec<u32>, String> {
-    let mut uids = Vec::new();
-    'messages: for message in &folder.messages {
-        let mut i = 0;
-        while i < keys.len() {
-            let key = keys[i].to_uppercase();
-            let value = |n: usize| {
-                keys.get(i + n)
-                    .cloned()
-                    .ok_or(format!("missing {key} value"))
-            };
-            let matched = match key.as_str() {
-                "ALL" => {
-                    i += 1;
-                    true
-                }
-                "CHARSET" => {
-                    if value(1)?.to_uppercase() != "UTF-8" {
-                        return Err("unsupported charset".into());
-                    }
-                    i += 2;
-                    true
-                }
-                "FROM" | "TO" | "SUBJECT" => {
-                    let field = message.header_field(&key);
-                    let found = contains(&field, &value(1)?);
-                    i += 2;
-                    found
-                }
-                "TEXT" => {
-                    let found = contains(&String::from_utf8_lossy(&message.raw), &value(1)?);
-                    i += 2;
-                    found
-                }
-                "HEADER" => {
-                    let field = message.header_field(&value(1)?);
-                    let found = contains(&field, &value(2)?);
-                    i += 3;
-                    found
-                }
-                "SINCE" | "BEFORE" => {
-                    value(1)?;
-                    i += 2;
-                    true
-                }
-                "X-GM-THRID" => {
-                    let wanted: u64 = value(1)?.parse().map_err(|_| "bad thread id")?;
-                    i += 2;
-                    message.thread_id == Some(wanted)
-                }
-                other => return Err(format!("unknown search key {other}")),
-            };
-            if !matched {
-                continue 'messages;
-            }
+/// Ключ поиска поддельного сервера.
+enum Key {
+    All,
+    Header(String, String),
+    Text(String),
+    Ignored,
+    Thread(u64),
+    /// `UID 1:3,7`.
+    Uids(Vec<(u32, u32)>),
+    Or(Box<Key>, Box<Key>),
+    Not(Box<Key>),
+    Group(Vec<Key>),
+}
+
+/// Слова команды со скобками отдельно: `((TO` → `(`, `(`, `TO`. Строки в кавычках с
+/// круглыми скобками по краям тесты не используют.
+fn split_parens(keys: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in keys {
+        let mut rest = key.as_str();
+        while let Some(tail) = rest.strip_prefix('(') {
+            out.push("(".to_string());
+            rest = tail;
         }
-        uids.push(message.uid);
+        let mut closing = 0;
+        while let Some(head) = rest.strip_suffix(')') {
+            closing += 1;
+            rest = head;
+        }
+        if !rest.is_empty() {
+            out.push(rest.to_string());
+        }
+        out.extend(std::iter::repeat_n(")".to_string(), closing));
     }
-    Ok(uids)
+    out
+}
+
+fn parse_key(tokens: &[String], pos: &mut usize) -> Result<Key, String> {
+    let key = tokens
+        .get(*pos)
+        .cloned()
+        .ok_or("missing search key")?
+        .to_uppercase();
+    *pos += 1;
+    let mut value = || -> Result<String, String> {
+        let value = tokens
+            .get(*pos)
+            .cloned()
+            .ok_or(format!("missing {key} value"))?;
+        *pos += 1;
+        Ok(value)
+    };
+    Ok(match key.as_str() {
+        "ALL" => Key::All,
+        "FROM" | "TO" | "CC" | "SUBJECT" => Key::Header(key.clone(), value()?),
+        "TEXT" => Key::Text(value()?),
+        "HEADER" => {
+            let name = value()?;
+            Key::Header(name, value()?)
+        }
+        "SINCE" | "BEFORE" => {
+            value()?;
+            Key::Ignored
+        }
+        "UID" => {
+            let mut ranges = Vec::new();
+            for part in value()?.split(',') {
+                let (a, b) = part.split_once(':').unwrap_or((part, part));
+                let a: u32 = a.parse().map_err(|_| "bad uid set")?;
+                let b: u32 = b.parse().map_err(|_| "bad uid set")?;
+                ranges.push((a.min(b), a.max(b)));
+            }
+            Key::Uids(ranges)
+        }
+        "X-GM-THRID" => Key::Thread(value()?.parse().map_err(|_| "bad thread id")?),
+        "OR" => {
+            let left = parse_key(tokens, pos)?;
+            let right = parse_key(tokens, pos)?;
+            Key::Or(Box::new(left), Box::new(right))
+        }
+        "NOT" => Key::Not(Box::new(parse_key(tokens, pos)?)),
+        "(" => {
+            let mut keys = Vec::new();
+            loop {
+                match tokens.get(*pos).map(String::as_str) {
+                    Some(")") => {
+                        *pos += 1;
+                        break;
+                    }
+                    Some(_) => keys.push(parse_key(tokens, pos)?),
+                    None => return Err("unbalanced parentheses".into()),
+                }
+            }
+            if keys.is_empty() {
+                return Err("empty parentheses".into());
+            }
+            Key::Group(keys)
+        }
+        other => return Err(format!("unknown search key {other}")),
+    })
+}
+
+fn matches(key: &Key, message: &FakeMessage) -> bool {
+    match key {
+        Key::All | Key::Ignored => true,
+        Key::Header(name, value) => contains(&message.header_field(name), value),
+        Key::Text(value) => contains(&String::from_utf8_lossy(&message.raw), value),
+        Key::Thread(wanted) => message.thread_id == Some(*wanted),
+        Key::Uids(ranges) => ranges.iter().any(|(a, b)| (*a..=*b).contains(&message.uid)),
+        Key::Or(left, right) => matches(left, message) || matches(right, message),
+        Key::Not(inner) => !matches(inner, message),
+        Key::Group(keys) => keys.iter().all(|k| matches(k, message)),
+    }
+}
+
+fn search(folder: &FakeFolder, keys: &[String]) -> Result<Vec<u32>, String> {
+    let mut tokens = split_parens(keys);
+    if tokens
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("CHARSET"))
+    {
+        if tokens.get(1).map(|t| t.to_uppercase()).as_deref() != Some("UTF-8") {
+            return Err("unsupported charset".into());
+        }
+        tokens.drain(..2);
+    }
+    let mut pos = 0;
+    let mut parsed = Vec::new();
+    while pos < tokens.len() {
+        parsed.push(parse_key(&tokens, &mut pos)?);
+    }
+    Ok(folder
+        .messages
+        .iter()
+        .filter(|message| parsed.iter().all(|key| matches(key, message)))
+        .map(|message| message.uid)
+        .collect())
 }
 
 fn fetch_response(seq: usize, message: &FakeMessage, items: &str) -> Vec<u8> {

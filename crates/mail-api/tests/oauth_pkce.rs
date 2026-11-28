@@ -65,9 +65,11 @@ fn provider_settings() {
 
     assert!(OAuthSettings::for_provider(Provider::Icloud).is_none());
     assert!(OAuthSettings::for_provider(Provider::Custom).is_none());
+    assert!(OAuthSettings::for_provider(Provider::Outlook).is_some());
     for provider in [
         Provider::Gmail,
         Provider::Yandex,
+        Provider::Outlook,
         Provider::Icloud,
         Provider::Custom,
     ] {

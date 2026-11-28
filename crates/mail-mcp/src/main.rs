@@ -10,8 +10,10 @@ use clap::{Parser, Subcommand};
 // Часть API одобренных значений и профилей нужна только TUI.
 #[allow(dead_code)]
 mod approved;
+mod cache;
 mod cli;
 mod clients;
+mod keys;
 #[allow(dead_code)]
 mod profiles;
 mod setup;

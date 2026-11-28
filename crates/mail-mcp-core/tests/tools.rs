@@ -9,9 +9,12 @@ use async_trait::async_trait;
 use mail_api::MailError;
 use mail_api::message::{Folder, MessageHeaders, MessageRef, RawMessage};
 use mail_api::parse::parse_header_fields;
-use mail_api::store::{FolderUids, MailStore, ServerSearch};
+use mail_api::store::{FolderUids, MailStore, SearchExpr, ServerSearch};
 use mail_mcp_core::journal::{FileJournal, Journal, JournalEntry, JournalError, JournalFilter};
-use mail_mcp_core::policy::{Condition, Field, Mode, Op, Policy, Reason, Rule};
+use mail_mcp_core::message_id::MessageIds;
+use mail_mcp_core::policy::{
+    Condition, Field, Mark, MarkKind, MarkedMessage, Mode, Op, Policy, Reason, Rule,
+};
 use mail_mcp_core::policy_store::PolicySource;
 use mail_mcp_core::server::{MailServer, ServerConfig, StoreProvider, StoreSession};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
@@ -39,6 +42,10 @@ struct FakeStore {
     downloaded: Mutex<Vec<(String, u32)>>,
     /// Ящик недоступен: любая операция — ошибка.
     broken: bool,
+    /// Сервер без отбора (`ServerSearch::filter` не учитывается): полный перебор.
+    ignore_filter: bool,
+    /// Сколько заголовков писем отдал ящик (`headers`).
+    fetched_headers: AtomicUsize,
 }
 
 fn folder(name: &str, special_use: Option<&str>, selectable: bool) -> Folder {
@@ -91,14 +98,46 @@ impl FakeStore {
         }
     }
 
-    fn matches(message: &Stored, search: &ServerSearch) -> bool {
+    /// Ящик с метками (как Gmail): у писем есть метки или цепочки Gmail.
+    fn has_labels(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| !m.labels.is_empty() || m.thread_id.is_some())
+    }
+
+    /// Отбор как на сервере: подстрока без учёта регистра в заголовке (тема — декодированная).
+    fn filter_matches(&self, message: &Stored, expr: &SearchExpr) -> bool {
+        let raw = &message.raw;
+        let header = |name: &str| header_values(raw, name).join(" ");
+        match expr {
+            SearchExpr::And(items) => items.iter().all(|e| self.filter_matches(message, e)),
+            SearchExpr::Or(items) => items.iter().any(|e| self.filter_matches(message, e)),
+            SearchExpr::Not(inner) => !self.filter_matches(message, inner),
+            SearchExpr::IfLabels(inner) => self.has_labels() && self.filter_matches(message, inner),
+            SearchExpr::From(v) => contains(&header("From"), v),
+            SearchExpr::To(v) => contains(&header("To"), v),
+            SearchExpr::Cc(v) => contains(&header("Cc"), v),
+            SearchExpr::Subject(v) => {
+                contains(parse_header_fields(raw).subject.as_deref().unwrap_or(""), v)
+            }
+            SearchExpr::Header(name, v) => contains(&header(name), v),
+            SearchExpr::Uids(uids) => uids.contains(&message.uid),
+        }
+    }
+
+    fn matches(&self, message: &Stored, search: &ServerSearch) -> bool {
         let raw = &message.raw;
         let fields = parse_header_fields(raw);
         let header = |name: &str| header_values(raw, name).join(" ");
-        search
-            .from
-            .as_ref()
-            .is_none_or(|v| contains(&header("From"), v))
+        (self.ignore_filter
+            || search
+                .filter
+                .as_ref()
+                .is_none_or(|f| self.filter_matches(message, f)))
+            && search
+                .from
+                .as_ref()
+                .is_none_or(|v| contains(&header("From"), v))
             && search
                 .to
                 .as_ref()
@@ -143,7 +182,7 @@ impl MailStore for FakeStore {
         let mut uids: Vec<u32> = self
             .messages
             .iter()
-            .filter(|m| m.folder == folder && Self::matches(m, search))
+            .filter(|m| m.folder == folder && self.matches(m, search))
             .map(|m| m.uid)
             .collect();
         uids.sort_unstable();
@@ -163,7 +202,7 @@ impl MailStore for FakeStore {
         if uid_validity != UIDV {
             return Ok(Vec::new());
         }
-        Ok(uids
+        let found: Vec<MessageHeaders> = uids
             .iter()
             .filter_map(|uid| {
                 self.messages
@@ -171,7 +210,10 @@ impl MailStore for FakeStore {
                     .find(|m| m.folder == folder && m.uid == *uid)
             })
             .map(headers_of)
-            .collect())
+            .collect();
+        self.fetched_headers
+            .fetch_add(found.len(), Ordering::SeqCst);
+        Ok(found)
     }
 
     async fn raw_message(
@@ -537,6 +579,7 @@ impl Setup {
             profile: "work".into(),
             mailbox: "me@example.net".into(),
             allowed_dirs: vec![files.clone()],
+            message_ids: message_ids(),
             ..self.config
         };
         let server = MailServer::new(config, provider.clone(), policy.clone(), journal);
@@ -571,13 +614,17 @@ fn text(result: &CallToolResult) -> String {
         .join("\n")
 }
 
+/// Ключ подписи идентификаторов писем тестового сервера.
+fn message_ids() -> MessageIds {
+    MessageIds::new([5; 32])
+}
+
 fn id(folder: &str, uid: u32) -> String {
-    MessageRef {
+    message_ids().encode(&MessageRef {
         folder: folder.into(),
         uid_validity: UIDV,
         uid,
-    }
-    .encode()
+    })
 }
 
 fn subjects(result: &Value) -> Vec<String> {
@@ -776,6 +823,28 @@ async fn search_validates_arguments() {
 }
 
 #[tokio::test]
+async fn unsigned_ids_are_rejected_without_the_mailbox() {
+    let h = start(rules_policy()).await;
+    let missing = h.err("get_message", json!({"id": id("INBOX", 99)})).await;
+    let before = h.store.fetched_headers.load(Ordering::SeqCst);
+    let allowed = MessageRef {
+        folder: "INBOX".into(),
+        uid_validity: UIDV,
+        uid: 1,
+    };
+    // Открытый формат и чужой ключ: ответ как у несуществующего письма, ящик не спрошен.
+    for forged in [allowed.encode(), MessageIds::new([6; 32]).encode(&allowed)] {
+        assert_eq!(h.err("get_message", json!({"id": forged})).await, missing);
+        assert_eq!(h.err("get_thread", json!({"id": forged})).await, missing);
+    }
+    assert_eq!(h.store.fetched_headers.load(Ordering::SeqCst), before);
+    // Подписанный — принимается; id из ответов подходит для следующего вызова.
+    let found = h.ok("search_messages", json!({})).await;
+    let first = ids(&found)[0].clone();
+    h.ok("get_message", json!({"id": first})).await;
+}
+
+#[tokio::test]
 async fn hidden_message_looks_like_missing_one() {
     let h = start(rules_policy()).await;
     let hidden = h.err("get_message", json!({"id": id("INBOX", 2)})).await;
@@ -785,7 +854,7 @@ async fn hidden_message_looks_like_missing_one() {
     let stale = h
         .err(
             "get_message",
-            json!({"id": MessageRef { folder: "INBOX".into(), uid_validity: 1, uid: 1 }.encode()}),
+            json!({"id": message_ids().encode(&MessageRef { folder: "INBOX".into(), uid_validity: 1, uid: 1 })}),
         )
         .await;
     assert_eq!(hidden, missing);
@@ -1281,4 +1350,664 @@ async fn session_authserv_ids_override_config() {
     *h.provider.authserv_ids.lock().unwrap() = Some(vec!["mx.example.net".into()]);
     let result = h.ok("search_messages", json!({})).await;
     assert_eq!(subjects(&result), ["Signed"]);
+}
+
+// ---------------------------------------------------------------- отбор по правилам
+
+/// Большой ящик: 800 писем от разных отправителей с разными темами и получателями.
+fn big_mailbox(ignore_filter: bool) -> FakeStore {
+    let senders = [
+        "alice@example.com",
+        "bob@mail.example.com",
+        "carol@badexample.com",
+        "Dave@Example.ORG",
+        "eve@example.net",
+    ];
+    let subjects = [
+        "Invoice May",
+        "Re: Fwd: invoice",
+        "Q3-report ready",
+        "Счёт за май",
+        "Weekly digest",
+        "invoices list",
+        "ＩＮＶＯＩＣＥ wide",
+    ];
+    let mut messages = Vec::new();
+    for uid in 1..=800u32 {
+        let from = senders[(uid as usize * 7) % senders.len()];
+        let subject = subjects[(uid as usize * 11) % subjects.len()];
+        let cc = if uid % 13 == 0 {
+            "Cc: Team <team@example.org>\r\n"
+        } else {
+            ""
+        };
+        let raw = format!(
+            "From: {from}\r\nTo: me@example.net\r\n{cc}Subject: {subject}\r\n\
+             Date: Mon, 02 Mar 2026 10:00:00 +0000\r\nMessage-ID: <{uid}@example.com>\r\n\r\nbody"
+        );
+        let folder = if uid % 10 == 0 { "Archive" } else { "INBOX" };
+        messages.push(stored(folder, uid, raw.into_bytes()));
+    }
+    FakeStore {
+        folders: vec![
+            folder("INBOX", None, true),
+            folder("Archive", None, true),
+            folder("Sent", Some("\\Sent"), true),
+        ],
+        messages,
+        ignore_filter,
+        ..FakeStore::default()
+    }
+}
+
+fn cond(field: Field, op: Op, values: &[&str]) -> Condition {
+    Condition {
+        op,
+        ..condition(field, values)
+    }
+}
+
+/// Все страницы поиска (id писем по порядку) и число скачанных заголовков.
+async fn search_all(h: &Harness, folder: &str) -> (Vec<String>, usize) {
+    let mut found = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = json!({"folder": folder, "limit": 100});
+        if let Some(cursor) = &cursor {
+            args["cursor"] = json!(cursor);
+        }
+        let page = h.ok("search_messages", args).await;
+        found.extend(ids(&page));
+        match page.get("next_cursor").and_then(Value::as_str) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    (found, h.store.fetched_headers.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn prefilter_matches_full_scan_and_reads_only_candidates() {
+    let policies = vec![
+        // Точный адрес и домен с поддоменами (`badexample.com` сервер найдёт, движок отсеет).
+        vec![rule(
+            "sender",
+            vec![condition(
+                Field::Sender,
+                &["ALICE@example.com", "@example.com"],
+            )],
+        )],
+        // Тема целым словом: `invoices` и полноширинные буквы — только движок.
+        vec![rule(
+            "subject",
+            vec![condition(Field::Subject, &["invoice"])],
+        )],
+        // Получатель через Cc и правило по папке.
+        vec![
+            rule(
+                "team",
+                vec![condition(Field::Recipient, &["team@example.org"])],
+            ),
+            rule(
+                "archive",
+                vec![
+                    condition(Field::Folder, &["Archive"]),
+                    condition(Field::Sender, &["dave@example.org"]),
+                ],
+            ),
+        ],
+        // И внутри правила, «не содержит» не сужает, но правило сужено отправителем.
+        vec![rule(
+            "and",
+            vec![
+                condition(Field::Sender, &["eve@example.net"]),
+                cond(Field::Subject, Op::NotMatches, &["digest"]),
+            ],
+        )],
+        // Правило без сужаемых условий: отбора нет, результат тот же.
+        vec![
+            rule(
+                "alice",
+                vec![condition(Field::Sender, &["alice@example.com"])],
+            ),
+            rule("cyr", vec![condition(Field::Subject, &["счёт"])]),
+        ],
+        // Правило только для другой папки: во входящих кандидатов нет.
+        vec![rule("sent", vec![condition(Field::Folder, &["Sent"])])],
+    ];
+    for rules in policies {
+        let policy = Policy {
+            rules: rules.clone(),
+            ..Policy::default()
+        };
+        for folder in ["INBOX", "Archive"] {
+            let mut full = Setup::new(policy.clone());
+            full.store = big_mailbox(true);
+            let full = full.start().await;
+            let mut fast = Setup::new(policy.clone());
+            fast.store = big_mailbox(false);
+            let fast = fast.start().await;
+            let (expected, scanned_all) = search_all(&full, folder).await;
+            let (got, scanned) = search_all(&fast, folder).await;
+            let names: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(got, expected, "{names:?} in {folder}");
+            assert!(scanned <= scanned_all, "{names:?} in {folder}");
+            // Сужаемые правила — заголовки только кандидатов (3 отправителя из 5 подходят
+            // под подстроку `example.com`, а под правила — 2).
+            // В Archive все письма — от Алисы.
+            if folder == "INBOX"
+                && (names == ["sender"] || names == ["and"] || names == ["team", "archive"])
+            {
+                assert!(!got.is_empty(), "{names:?} in {folder}");
+                assert!(scanned < scanned_all, "{scanned} of {scanned_all}");
+            }
+            if names == ["and"] && folder == "INBOX" {
+                assert!(scanned * 3 < scanned_all, "{scanned} of {scanned_all}");
+            }
+            if names == ["sent"] {
+                assert!(got.is_empty());
+                assert_eq!(scanned, 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prefilter_with_text_conditions_and_marks_matches_full_scan() {
+    let marked = |uid: u32| MarkedMessage {
+        message_id: format!("{uid}@example.com"),
+        folder: "INBOX".into(),
+        uid_validity: UIDV,
+        uid,
+    };
+    let mark = |id: &str, kind, messages, follow_replies| Mark {
+        id: id.into(),
+        kind,
+        label: "marked".into(),
+        thread_root: None,
+        messages,
+        follow_replies,
+        created: 0,
+    };
+    // Письма Боба (не под правилами), отмеченные вручную.
+    let marks = vec![
+        mark("mark-1", MarkKind::Message, vec![marked(1)], false),
+        mark(
+            "mark-2",
+            MarkKind::Thread,
+            vec![marked(6), marked(11)],
+            false,
+        ),
+    ];
+    let rules = vec![
+        rule(
+            "alice-text",
+            vec![
+                condition(Field::Sender, &["alice@example.com"]),
+                text_condition(Op::Matches, &["body"]),
+            ],
+        ),
+        rule(
+            "eve-not-secret",
+            vec![
+                condition(Field::Sender, &["eve@example.net"]),
+                text_condition(Op::NotMatches, &["secret"]),
+            ],
+        ),
+    ];
+    for (rules, follow) in [(rules.clone(), false), (Vec::new(), false), (rules, true)] {
+        let mut marks = marks.clone();
+        marks[1].follow_replies = follow;
+        let policy = Policy {
+            rules: rules.clone(),
+            marks,
+            ..Policy::default()
+        };
+        let mut full = Setup::new(policy.clone());
+        full.store = big_mailbox(true);
+        let full = full.start().await;
+        let mut fast = Setup::new(policy);
+        fast.store = big_mailbox(false);
+        let fast = fast.start().await;
+        let (expected, scanned_all) = search_all(&full, "INBOX").await;
+        let (got, scanned) = search_all(&fast, "INBOX").await;
+        assert_eq!(got, expected, "rules: {}, follow: {follow}", rules.len());
+        for uid in [1, 6, 11] {
+            assert!(got.contains(&id("INBOX", uid)), "{uid}");
+        }
+        if follow {
+            // Отметка с новыми ответами: отбора нет, но результат тот же.
+            assert_eq!(scanned, scanned_all);
+        } else {
+            assert!(scanned * 2 < scanned_all, "{scanned} of {scanned_all}");
+        }
+        if rules.is_empty() {
+            assert_eq!(got.len(), 3);
+            assert_eq!(scanned, 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn prefilter_keeps_threads_complete() {
+    for ignore_filter in [false, true] {
+        let mut setup = Setup::new(rules_policy());
+        setup.store.ignore_filter = ignore_filter;
+        let h = setup.start().await;
+        let thread = h.ok("get_thread", json!({"id": id("INBOX", 3)})).await;
+        assert_eq!(
+            ids(&thread),
+            [id("INBOX", 1), id("Sent", 1), id("INBOX", 3)],
+            "ignore_filter={ignore_filter}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prefilter_keeps_messages_allowed_by_gmail_labels() {
+    // Письмо во входящих с меткой Work: правило «папка Work и отправитель» его разрешает.
+    let mut store = mailbox();
+    store.messages[1].labels = vec!["\\Inbox".into(), "Work".into()];
+    let policy = Policy {
+        rules: vec![rule(
+            "work",
+            vec![
+                condition(Field::Folder, &["Work"]),
+                condition(Field::Sender, &["mallory@example.org"]),
+            ],
+        )],
+        ..Policy::default()
+    };
+    let mut setup = Setup::new(policy);
+    setup.store = store;
+    let h = setup.start().await;
+    let result = h.ok("search_messages", json!({})).await;
+    assert_eq!(ids(&result), [id("INBOX", 2)]);
+    // Только кандидат отбора (письма Мэллори), а не вся папка.
+    assert_eq!(h.store.fetched_headers.load(Ordering::SeqCst), 2);
+}
+
+// ---------------------------------------------------------------- условия на текст и выражения
+
+fn text_condition(op: Op, values: &[&str]) -> Condition {
+    Condition {
+        op,
+        ..condition(Field::Text, values)
+    }
+}
+
+/// Письма Алисы, в тексте которых есть «reply» (только ответ Алисы, письмо 3).
+fn text_policy() -> Policy {
+    Policy {
+        rules: vec![rule(
+            "alice-replies",
+            vec![
+                condition(Field::Sender, &["alice@example.com"]),
+                text_condition(Op::Matches, &["reply"]),
+            ],
+        )],
+        ..Policy::default()
+    }
+}
+
+fn sorted(mut list: Vec<(String, u32)>) -> Vec<(String, u32)> {
+    list.sort();
+    list
+}
+
+#[tokio::test]
+async fn text_rule_downloads_only_messages_that_pass_other_conditions() {
+    let h = start(text_policy()).await;
+    let result = h.ok("search_messages", json!({})).await;
+    assert_eq!(ids(&result), [id("INBOX", 3)]);
+    // Скачаны для проверки только письма Алисы; письма Мэллори — нет.
+    assert_eq!(
+        sorted(h.downloaded()),
+        [("INBOX".to_owned(), 1), ("INBOX".to_owned(), 3)]
+    );
+    // В журнале — только выданное письмо и поиск, текстов нет.
+    let journal = h.journal();
+    assert_eq!(journal.len(), 2);
+    assert_eq!(
+        journal[0].message.as_ref().unwrap().reason,
+        Reason::Rule {
+            id: "alice-replies".into(),
+            name: "rule alice-replies".into()
+        }
+    );
+    let raw = std::fs::read_to_string(&h.journal_path).unwrap();
+    assert!(!raw.contains("Reply from Alice") && !raw.contains("See the report"));
+    // Сводка поиска текста не содержит.
+    assert!(!result.to_string().contains("Reply from Alice"));
+}
+
+#[tokio::test]
+async fn text_rule_hidden_message_looks_like_missing_one() {
+    let h = start(text_policy()).await;
+    // Письмо Алисы без слова в тексте: скрыто, как несуществующее.
+    let hidden = h.err("get_message", json!({"id": id("INBOX", 1)})).await;
+    let missing = h.err("get_message", json!({"id": id("INBOX", 99)})).await;
+    let stranger = h.err("get_message", json!({"id": id("INBOX", 2)})).await;
+    assert_eq!(hidden, missing);
+    assert_eq!(stranger, missing);
+    assert!(!hidden.contains("report"));
+    let save = h
+        .err(
+            "save_attachment",
+            json!({"id": id("INBOX", 1), "index": 0, "save_to": h.files.to_str().unwrap()}),
+        )
+        .await;
+    assert_eq!(save, missing);
+    let thread = h.err("get_thread", json!({"id": id("INBOX", 1)})).await;
+    assert_eq!(thread, missing);
+    assert!(h.journal().is_empty());
+    // Письмо Мэллори не скачивалось: его заголовки не прошли условие по отправителю.
+    assert!(!h.downloaded().contains(&("INBOX".to_owned(), 2)));
+
+    // Разрешённое письмо — целиком.
+    let message = h.ok("get_message", json!({"id": id("INBOX", 3)})).await;
+    assert!(
+        message["text"]
+            .as_str()
+            .unwrap()
+            .contains("Reply from Alice")
+    );
+    assert_eq!(h.journal().len(), 1);
+}
+
+#[tokio::test]
+async fn text_rule_in_threads_and_attachments() {
+    let mut policy = text_policy();
+    policy
+        .rules
+        .push(rule("sent", vec![condition(Field::Folder, &["Sent"])]));
+    policy.rules.push(rule(
+        "report-text",
+        vec![
+            condition(Field::Folder, &["INBOX"]),
+            text_condition(Op::Matches, &["the report"]),
+        ],
+    ));
+    let h = start(policy).await;
+    let thread = h.ok("get_thread", json!({"id": id("INBOX", 3)})).await;
+    assert_eq!(
+        ids(&thread),
+        [id("INBOX", 1), id("Sent", 1), id("INBOX", 3)]
+    );
+    assert!(thread.get("note").is_none(), "{thread}");
+    // Ответ Мэллори (папка INBOX прошла) скачан для проверки, но не выдан и не записан.
+    assert!(!thread.to_string().contains("mallory"));
+    assert!(h.journal().iter().all(|e| {
+        e.message
+            .as_ref()
+            .is_none_or(|m| m.from.as_deref() != Some("mallory@example.org"))
+    }));
+
+    let saved = h
+        .ok(
+            "save_attachment",
+            json!({"id": id("INBOX", 1), "index": 0, "save_to": h.files.to_str().unwrap()}),
+        )
+        .await;
+    assert_eq!(saved["filename"], "../report.bin");
+}
+
+#[tokio::test]
+async fn text_not_contains_needs_the_whole_message() {
+    let policy = Policy {
+        rules: vec![rule(
+            "no-report",
+            vec![
+                condition(Field::Sender, &["alice@example.com"]),
+                text_condition(Op::NotMatches, &["report"]),
+            ],
+        )],
+        ..Policy::default()
+    };
+    let h = start(policy.clone()).await;
+    let result = h.ok("search_messages", json!({})).await;
+    assert_eq!(ids(&result), [id("INBOX", 3)]);
+
+    // Письмо обрезано по размеру — «не содержит» не доказано, письмо скрыто.
+    let mut setup = Setup::new(policy);
+    setup.config.max_message_bytes = Some(200);
+    let h = setup.start().await;
+    let result = h.ok("search_messages", json!({})).await;
+    assert_eq!(result["messages"], json!([]));
+}
+
+#[tokio::test]
+async fn text_checks_download_little_and_have_a_byte_budget() {
+    let mut store = mailbox();
+    store.messages.clear();
+    let filler = "word ".repeat(mail_mcp_core::TEXT_CHECK_BYTES / 5 + 1000);
+    // Слово в начале — найдено в скачанной части; после предела — нет, письмо скрыто.
+    let early = plain(&format!("needle {filler}"));
+    let late = plain(&format!("{filler} needle"));
+    let count = (mail_mcp_core::TEXT_CHECK_BUDGET / mail_mcp_core::TEXT_CHECK_BYTES) as u32 + 4;
+    for uid in 1..=count {
+        let message_id = format!("b{uid}@example.com");
+        let body = if uid == count - 1 { &late } else { &early };
+        store.messages.push(stored(
+            "INBOX",
+            uid,
+            raw(Mail {
+                message_id: &message_id,
+                body,
+                ..DEFAULT_MAIL
+            }),
+        ));
+    }
+    let mut setup = Setup::new(Policy {
+        rules: vec![rule(
+            "needle",
+            vec![
+                condition(Field::Sender, &["alice@example.com"]),
+                text_condition(Op::Matches, &["needle"]),
+            ],
+        )],
+        ..Policy::default()
+    });
+    setup.store = store;
+    let h = setup.start().await;
+    let page = h.ok("search_messages", json!({"limit": 100})).await;
+    // Новые первыми: последнее письмо — да, предпоследнее (слово после предела) — нет.
+    let found = ids(&page);
+    assert!(found.contains(&id("INBOX", count)), "{page}");
+    assert!(!found.contains(&id("INBOX", count - 1)), "{page}");
+    // Бюджет байт кончился раньше, чем письма: пометка та же, что у других пределов.
+    assert!(
+        page["note"]
+            .as_str()
+            .unwrap()
+            .contains("stopped before all messages were checked"),
+        "{page}"
+    );
+    assert!(page.get("next_cursor").is_some(), "{page}");
+    let checked = h.downloaded().len();
+    assert!(checked * mail_mcp_core::TEXT_CHECK_BYTES <= mail_mcp_core::TEXT_CHECK_BUDGET);
+    assert!(checked < count as usize);
+}
+
+#[tokio::test]
+async fn text_checks_are_limited_per_call() {
+    let mut store = mailbox();
+    store.messages.clear();
+    let count = mail_mcp_core::MAX_TEXT_CHECKS as u32 + 5;
+    let body = plain("nothing here");
+    for uid in 1..=count {
+        let message_id = format!("n{uid}@example.com");
+        store.messages.push(stored(
+            "INBOX",
+            uid,
+            raw(Mail {
+                message_id: &message_id,
+                body: &body,
+                ..DEFAULT_MAIL
+            }),
+        ));
+    }
+    let mut setup = Setup::new(Policy {
+        rules: vec![rule(
+            "needle",
+            vec![
+                condition(Field::Sender, &["alice@example.com"]),
+                text_condition(Op::Matches, &["needle"]),
+            ],
+        )],
+        ..Policy::default()
+    });
+    setup.store = store;
+    let h = setup.start().await;
+    let page = h.ok("search_messages", json!({})).await;
+    assert_eq!(page["messages"], json!([]));
+    assert!(
+        page["note"]
+            .as_str()
+            .unwrap()
+            .contains("stopped before all messages were checked"),
+        "{page}"
+    );
+    assert_eq!(h.downloaded().len(), 200);
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    let page = h.ok("search_messages", json!({"cursor": cursor})).await;
+    assert_eq!(page["messages"], json!([]));
+    assert!(page.get("next_cursor").is_none(), "{page}");
+    // Продолжение проверило оставшиеся письма, каждое — один раз.
+    let mut downloaded = h.downloaded();
+    downloaded.sort();
+    downloaded.dedup();
+    assert_eq!(downloaded.len(), count as usize);
+    assert_eq!(h.downloaded().len(), count as usize);
+}
+
+#[tokio::test]
+async fn subject_regex_rule_works_in_tools() {
+    let policy = Policy {
+        rules: vec![rule(
+            "replies",
+            vec![
+                condition(Field::Folder, &["INBOX"]),
+                Condition {
+                    op: Op::MatchesRegex,
+                    ..condition(Field::Subject, &["^re:\\s+report$"])
+                },
+                Condition {
+                    op: Op::NotMatches,
+                    ..condition(Field::Sender, &["example.org"])
+                },
+            ],
+        )],
+        ..Policy::default()
+    };
+    let h = start(policy).await;
+    let result = h.ok("search_messages", json!({})).await;
+    assert_eq!(ids(&result), [id("INBOX", 3)]);
+    // Решение по заголовкам: ничего не скачано.
+    assert!(h.downloaded().is_empty());
+    let hidden = h.err("get_message", json!({"id": id("INBOX", 1)})).await;
+    let missing = h.err("get_message", json!({"id": id("INBOX", 99)})).await;
+    assert_eq!(hidden, missing);
+}
+
+// ---------------------------------------------------------------- ручные отметки
+
+fn marked(message_id: &str, folder: &str, uid: u32) -> MarkedMessage {
+    MarkedMessage {
+        message_id: message_id.into(),
+        folder: folder.into(),
+        uid_validity: UIDV,
+        uid,
+    }
+}
+
+fn marks_policy(kind: MarkKind, messages: Vec<MarkedMessage>) -> Policy {
+    Policy {
+        marks: vec![Mark {
+            id: "mark-1".into(),
+            kind,
+            label: "Marked by hand".into(),
+            thread_root: messages.first().map(|m| m.message_id.clone()),
+            messages,
+            follow_replies: false,
+            created: 0,
+        }],
+        ..Policy::default()
+    }
+}
+
+#[tokio::test]
+async fn marked_message_is_visible_without_rules() {
+    let mut setup = Setup::new(marks_policy(
+        MarkKind::Message,
+        vec![marked("m1@example.org", "INBOX", 2)],
+    ));
+    // Подделка: другое письмо с тем же Message-ID.
+    let forged_body = plain("FORGED");
+    setup.store.messages.push(stored(
+        "INBOX",
+        6,
+        raw(Mail {
+            from: "mallory@example.org",
+            subject: "Forged",
+            message_id: "m1@example.org",
+            date: "Fri, 06 Mar 2026 10:00:00 +0000",
+            body: &forged_body,
+            ..DEFAULT_MAIL
+        }),
+    ));
+    let h = setup.start().await;
+    let result = h.ok("search_messages", json!({})).await;
+    assert_eq!(subjects(&result), ["Secret"]);
+    let message = h.ok("get_message", json!({"id": id("INBOX", 2)})).await;
+    assert!(message.to_string().contains("SECRET-BODY"));
+    let hidden = h.err("get_message", json!({"id": id("INBOX", 6)})).await;
+    assert!(hidden.contains("message not found"), "{hidden}");
+    h.err("get_message", json!({"id": id("INBOX", 1)})).await;
+    // Цепочка отмеченного письма — только оно само.
+    let thread = h.ok("get_thread", json!({"id": id("INBOX", 2)})).await;
+    assert_eq!(ids(&thread), [id("INBOX", 2)]);
+    // Папка отметки видна в списке папок.
+    let result = h
+        .ok("list_mailboxes", json!({"jq": "[.mailboxes[].name]"}))
+        .await;
+    assert_eq!(result, json!(["INBOX"]));
+    let entry = h.journal().into_iter().find_map(|e| e.message).unwrap();
+    assert_eq!(
+        entry.reason,
+        Reason::Mark {
+            id: "mark-1".into(),
+            label: "Marked by hand".into()
+        }
+    );
+    // Владелец снял отметку — письмо снова скрыто.
+    *h.policy.policy.lock().unwrap() = Policy::default();
+    h.err("get_message", json!({"id": id("INBOX", 2)})).await;
+}
+
+#[tokio::test]
+async fn marked_thread_does_not_show_new_replies_unless_asked() {
+    let messages = vec![
+        marked("a1@example.com", "INBOX", 1),
+        marked("a2@example.com", "INBOX", 3),
+        marked("s1@example.net", "Sent", 1),
+    ];
+    let h = start(marks_policy(MarkKind::Thread, messages.clone())).await;
+    let thread = h.ok("get_thread", json!({"id": id("INBOX", 1)})).await;
+    // Ответ Мэллори пришёл в цепочку, но отмечен не был.
+    assert_eq!(
+        ids(&thread),
+        [id("INBOX", 1), id("Sent", 1), id("INBOX", 3)]
+    );
+    assert!(!thread.to_string().contains("mallory"));
+    h.err("get_message", json!({"id": id("INBOX", 4)})).await;
+
+    let mut policy = marks_policy(MarkKind::Thread, messages);
+    policy.marks[0].follow_replies = true;
+    *h.policy.policy.lock().unwrap() = policy;
+    let thread = h.ok("get_thread", json!({"id": id("INBOX", 1)})).await;
+    assert_eq!(ids(&thread).len(), 4);
+    h.ok("get_message", json!({"id": id("INBOX", 4)})).await;
+    // Письма вне цепочки по-прежнему скрыты.
+    h.err("get_message", json!({"id": id("INBOX", 2)})).await;
 }

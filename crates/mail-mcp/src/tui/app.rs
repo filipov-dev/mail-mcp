@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use mail_api::account::{AccountConfig, AuthMethod};
 use mail_api::credentials::{SecretKind, validate_profile_name};
+use mail_api::message::MessageHeaders;
 use mail_mcp_core::journal::JournalFilter;
-use mail_mcp_core::policy::Policy;
+use mail_mcp_core::policy::{Policy, Rule};
 use mcp_kit::registrations::Found;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -13,8 +14,10 @@ use super::backend::ProfileData;
 use super::input::{InputOutcome, SecretText, TextInput};
 use super::journal::JournalView;
 use super::mailbox::{MailboxForm, Row};
+use super::marks::{self, MarkConfirm};
 use super::preview::{self, DEFAULT_FOLDER, Preview, PreviewData};
 use super::rules::{self, PolicyEditor, TextTarget, View};
+use super::transfer::{self, ImportView};
 use crate::approved::Saved;
 use crate::profiles::{MAX_JOURNAL_RETENTION_DAYS, Profile};
 
@@ -75,6 +78,8 @@ pub struct Detail {
     pub preview: Option<Preview>,
     /// Папка предпросмотра.
     pub preview_folder: String,
+    /// Одобрен ли кэш заголовков; `None` — одобрение не читается.
+    pub header_cache_approved: Option<bool>,
 }
 
 impl Detail {
@@ -98,6 +103,7 @@ impl Detail {
             folders: None,
             preview: None,
             preview_folder: DEFAULT_FOLDER.to_owned(),
+            header_cache_approved: data.header_cache_approved,
         }
     }
 
@@ -109,6 +115,20 @@ impl Detail {
 
     pub fn retention_days(&self) -> Option<u32> {
         self.file.as_ref().map(|p| p.journal_retention_days)
+    }
+
+    /// Работает ли кэш заголовков писем профиля: включён в `profiles.toml` и одобрен.
+    pub fn header_cache(&self) -> Option<bool> {
+        self.file
+            .as_ref()
+            .map(|p| p.header_cache && self.header_cache_approved == Some(true))
+    }
+
+    /// Кэш включён в `profiles.toml`, но не одобрен (или одобрение не читается): сервер его
+    /// не использует.
+    pub fn header_cache_unapproved(&self) -> bool {
+        self.file.as_ref().is_some_and(|p| p.header_cache)
+            && self.header_cache_approved != Some(true)
     }
 }
 
@@ -125,6 +145,10 @@ pub enum InputPurpose {
     PreviewFolder,
     /// Каталог для вложений: `None` — новый.
     Dir(Option<usize>),
+    /// Файл для экспорта правил.
+    ExportRules,
+    /// Файл для импорта правил.
+    ImportRules,
 }
 
 /// Действие после подтверждения.
@@ -133,10 +157,13 @@ pub enum ConfirmAction {
     DeleteProfile(String),
     RemoveCredentials(String),
     Rules(rules::Confirm),
+    /// Ручные отметки писем.
+    Marks(MarkConfirm),
     PruneJournal {
         profile: String,
         days: u32,
     },
+    EraseHeaderCache(String),
     /// Перейти к профилю с этим номером, отбросив черновики.
     DiscardAndSelect(usize),
     DiscardAndQuit,
@@ -160,6 +187,10 @@ pub enum Prompt {
     },
     /// Предпросмотр политики поверх вкладки Rules.
     Preview,
+    /// Список ручных отметок черновика.
+    Marks { selected: usize },
+    /// Импорт правил: разница с текущими правилами.
+    Import(Box<ImportView>),
     /// Вход через браузер: ждём возврата (клавиши разбирает цикл событий).
     OAuth {
         url: String,
@@ -210,16 +241,43 @@ pub enum Command {
         profile: String,
         days: u32,
     },
+    /// Включить или выключить кэш заголовков писем (`profiles.toml`).
+    SaveHeaderCache {
+        profile: String,
+        enabled: bool,
+    },
+    /// Стереть кэш заголовков писем профиля.
+    EraseHeaderCache(String),
     /// Каталоги для вложений: одобрение (macOS), затем `profiles.toml`.
     SaveDirs {
         profile: String,
         dirs: Vec<PathBuf>,
     },
-    /// Заголовки последних писем папки для предпросмотра.
+    /// Заголовки последних писем папки для предпросмотра (и тексты писем, которые нужны
+    /// правилам с условием на текст из `policy` — черновика на момент загрузки).
     Preview {
         profile: String,
         account: AccountConfig,
         folder: String,
+        policy: Policy,
+    },
+    /// Заголовки писем цепочки для ручной отметки.
+    MarkThread {
+        profile: String,
+        account: AccountConfig,
+        message: Box<MessageHeaders>,
+    },
+    /// Записать сохранённые правила в новый файл.
+    ExportRules {
+        path: PathBuf,
+        rules: Vec<Rule>,
+        /// В черновике есть несохранённые изменения (они не экспортируются).
+        unsaved: bool,
+    },
+    /// Прочитать файл правил для импорта.
+    ImportRules {
+        profile: String,
+        path: PathBuf,
     },
 }
 
@@ -238,6 +296,8 @@ pub fn busy_message(command: &Command) -> String {
         Command::DeleteProfile(_) => "deleting…".into(),
         Command::RemoveCredentials(_) => "removing credentials…".into(),
         Command::PruneJournal { .. } => "pruning the journal…".into(),
+        Command::SaveHeaderCache { .. } => "saving…".into(),
+        Command::EraseHeaderCache(_) => "erasing the header cache…".into(),
         Command::Reload | Command::LoadProfile(_) | Command::LoadJournal { .. } => {
             "loading…".into()
         }
@@ -248,6 +308,9 @@ pub fn busy_message(command: &Command) -> String {
         Command::Preview { folder, .. } => {
             format!("loading the latest message headers of `{folder}`…")
         }
+        Command::MarkThread { .. } => "looking for the messages of the thread…".into(),
+        Command::ExportRules { .. } => "exporting the rules…".into(),
+        Command::ImportRules { .. } => "reading the rules file…".into(),
         Command::None | Command::Quit => String::new(),
     }
 }
@@ -427,6 +490,15 @@ impl App {
         }
     }
 
+    pub fn header_cache_saved(&mut self, name: &str, enabled: bool) {
+        if let Some(detail) = self.detail_mut(name) {
+            detail.header_cache_approved = Some(enabled);
+            if let Some(file) = detail.file.as_mut() {
+                file.header_cache = enabled;
+            }
+        }
+    }
+
     pub fn set_check(&mut self, name: &str, result: Result<(String, Vec<String>), String>) {
         if let Some(detail) = self.detail_mut(name) {
             match result {
@@ -538,8 +610,8 @@ impl App {
                     self.confirm(
                         vec![
                             format!("Delete profile `{name}`?"),
-                            "Its app password, OAuth tokens, approved mailbox settings and \
-                             rules are deleted too. The journal is kept."
+                            "Its app password, OAuth tokens, approved mailbox settings, rules \
+                             and header cache are deleted too. The journal is kept."
                                 .into(),
                             "(y/n)".into(),
                         ],
@@ -603,7 +675,7 @@ impl App {
 
     /// Сохранённые настройки ящика без несохранённых правок (вход и проверка идут только
     /// с одобренными настройками).
-    fn saved_account(&mut self) -> Option<(String, AccountConfig)> {
+    pub(super) fn saved_account(&mut self) -> Option<(String, AccountConfig)> {
         let name = self.require_saved()?;
         let mailbox = &self.detail.as_ref()?.mailbox;
         if mailbox.saved.is_none() {
@@ -770,6 +842,15 @@ impl App {
         let Some(detail) = self.detail.as_mut() else {
             return Command::None;
         };
+        // Отметки, экспорт и импорт — со списка правил.
+        if matches!(detail.policy.view, View::List { .. }) {
+            match key.code {
+                KeyCode::Char('M') => return marks::open(self),
+                KeyCode::Char('e') => return transfer::start_export(self),
+                KeyCode::Char('i') => return transfer::start_import(self),
+                _ => {}
+            }
+        }
         match detail.policy.handle_key(key) {
             rules::Action::None => {}
             rules::Action::Status(status) => self.set_status(status),
@@ -871,6 +952,27 @@ impl App {
                     self.input(InputPurpose::Retention, input);
                 }
             }
+            KeyCode::Char('c') => {
+                if let Some(profile) = self.require_saved() {
+                    let enabled = !self
+                        .detail
+                        .as_ref()
+                        .and_then(Detail::header_cache)
+                        .unwrap_or_default();
+                    return Command::SaveHeaderCache { profile, enabled };
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(profile) = self.require_saved() {
+                    self.confirm(
+                        vec![
+                            format!("Erase the message header cache of `{profile}`? (y/n)"),
+                            "Running servers fill it again if the cache is on.".into(),
+                        ],
+                        ConfirmAction::EraseHeaderCache(profile),
+                    );
+                }
+            }
             KeyCode::Char('p') => {
                 if let Some(profile) = self.require_saved() {
                     let days = self
@@ -911,6 +1013,9 @@ impl App {
                 KeyCode::Char('y' | 'Y') => self.confirmed(action),
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                     self.set_status("cancelled");
+                    if let ConfirmAction::Marks(confirm) = &action {
+                        self.prompt = Some(marks::return_to(confirm));
+                    }
                     Command::None
                 }
                 _ => {
@@ -924,6 +1029,8 @@ impl App {
                 selected,
             } => self.pick_folder_key(key, rule, condition, selected),
             Prompt::Preview => self.preview_key(key),
+            Prompt::Marks { selected } => marks::list_key(self, key, selected),
+            Prompt::Import(view) => transfer::import_key(self, key, *view),
             // Пока идёт вход через браузер, клавиши разбирает цикл событий.
             prompt @ Prompt::OAuth { .. } => {
                 self.prompt = Some(prompt);
@@ -950,10 +1057,16 @@ impl App {
             .detail
             .as_ref()
             .map_or_else(|| DEFAULT_FOLDER.to_owned(), |d| d.preview_folder.clone());
+        let policy = self
+            .detail
+            .as_ref()
+            .map(|d| d.policy.draft.clone())
+            .unwrap_or_default();
         Command::Preview {
             profile,
             account,
             folder,
+            policy,
         }
     }
 
@@ -980,6 +1093,9 @@ impl App {
     }
 
     fn preview_key(&mut self, key: KeyEvent) -> Command {
+        if let Some(command) = marks::preview_key(self, key) {
+            return command;
+        }
         let Some(detail) = self.detail.as_mut() else {
             return Command::None;
         };
@@ -1083,6 +1199,8 @@ impl App {
                 }
                 return self.load_preview();
             }
+            InputPurpose::ExportRules => return transfer::submit_export(self, input.value()),
+            InputPurpose::ImportRules => return transfer::submit_import(self, input.value()),
             _ => {}
         }
         let Some(detail) = self.detail.as_mut() else {
@@ -1108,6 +1226,8 @@ impl App {
             | InputPurpose::Secret(_)
             | InputPurpose::Retention
             | InputPurpose::PreviewFolder
+            | InputPurpose::ExportRules
+            | InputPurpose::ImportRules
             | InputPurpose::Dir(_) => {}
         }
         Command::None
@@ -1164,6 +1284,7 @@ impl App {
             ConfirmAction::PruneJournal { profile, days } => {
                 Command::PruneJournal { profile, days }
             }
+            ConfirmAction::EraseHeaderCache(profile) => Command::EraseHeaderCache(profile),
             ConfirmAction::Rules(confirm) => {
                 if let Some(detail) = self.detail.as_mut() {
                     let status = detail.policy.confirm(confirm);
@@ -1171,6 +1292,7 @@ impl App {
                 }
                 Command::None
             }
+            ConfirmAction::Marks(confirm) => marks::confirmed(self, confirm),
             ConfirmAction::DiscardAndSelect(index) => {
                 self.detail = None;
                 self.select(index)
@@ -1201,6 +1323,7 @@ pub(crate) mod tests {
                 warning: None,
             },
             dirs_note: None,
+            header_cache_approved: Some(false),
         }
     }
 
@@ -1212,6 +1335,7 @@ pub(crate) mod tests {
             username: "user@example.com".into(),
             auth: AuthMethod::AppPassword,
             oauth_client_id: None,
+            oauth_tenant: None,
             authserv_ids: Vec::new(),
         }
     }
@@ -1463,6 +1587,49 @@ pub(crate) mod tests {
             Command::PruneJournal {
                 profile: "work".into(),
                 days: 30
+            }
+        );
+    }
+
+    #[test]
+    fn header_cache_toggle_and_erase() {
+        let mut app = app_with(&["work"]);
+        app.focus = Focus::Details;
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('c'))),
+            Command::SaveHeaderCache {
+                profile: "work".into(),
+                enabled: true
+            }
+        );
+        app.header_cache_saved("work", true);
+        assert_eq!(app.detail.as_ref().unwrap().header_cache(), Some(true));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('c'))),
+            Command::SaveHeaderCache {
+                profile: "work".into(),
+                enabled: false
+            }
+        );
+        assert_eq!(app.handle_key(key(KeyCode::Char('e'))), Command::None);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'))),
+            Command::EraseHeaderCache("work".into())
+        );
+
+        // Флаг вписан в `profiles.toml` без одобрения: кэш не работает, `c` — включить
+        // (с одобрением), а не выключить.
+        let detail = app.detail.as_mut().unwrap();
+        detail.header_cache_approved = Some(false);
+        detail.file.as_mut().unwrap().header_cache = true;
+        assert!(detail.header_cache_unapproved());
+        assert_eq!(detail.header_cache(), Some(false));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('c'))),
+            Command::SaveHeaderCache {
+                profile: "work".into(),
+                enabled: true
             }
         );
     }

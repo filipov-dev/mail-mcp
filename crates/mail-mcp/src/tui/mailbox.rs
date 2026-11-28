@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use mail_api::account::{AccountConfig, AuthMethod, IMAPS_PORT, Provider};
 use mail_api::credentials::SecretKind;
-use mail_api::oauth::YANDEX_SCOPE;
+use mail_api::oauth::{MICROSOFT_DEFAULT_TENANT, MICROSOFT_IMAP_SCOPE, YANDEX_SCOPE};
 
 /// Порт приёмника OAuth для Яндекса. Яндекс сверяет Redirect URI с тем, что указан при
 /// регистрации приложения, вместе с портом, поэтому порт постоянный (а не случайный, как у
@@ -22,11 +22,16 @@ pub const YANDEX_REDIRECT_PORT: u16 = 8765;
 /// Redirect URI приложения Яндекса (`CallbackListener::redirect_uri` на этом порту).
 pub const YANDEX_REDIRECT_URI: &str = "http://127.0.0.1:8765";
 
+/// Redirect URI приложения Microsoft Entra (платформа «Mobile and desktop applications»).
+/// Microsoft не сравнивает порт у адресов `localhost`, поэтому приёмник — на случайном
+/// порту, а браузер возвращается на `http://localhost:<порт>`.
+pub const MICROSOFT_REDIRECT_URI: &str = "http://localhost";
+
 /// Порт приёмника OAuth провайдера: `0` — случайный.
 pub fn oauth_redirect_port(provider: Provider) -> u16 {
     match provider {
         Provider::Yandex => YANDEX_REDIRECT_PORT,
-        Provider::Gmail | Provider::Icloud | Provider::Custom => 0,
+        Provider::Gmail | Provider::Outlook | Provider::Icloud | Provider::Custom => 0,
     }
 }
 
@@ -39,6 +44,8 @@ pub enum Row {
     Username,
     Auth,
     ClientId,
+    /// Арендатор Microsoft Entra (только Outlook и OAuth).
+    Tenant,
     TrustedIds,
     Save,
     SetPassword,
@@ -61,6 +68,7 @@ impl Row {
             Self::Username => "Login",
             Self::Auth => "Sign-in",
             Self::ClientId => "OAuth client ID",
+            Self::Tenant => "Microsoft tenant",
             Self::TrustedIds => "Trusted authserv-id",
             Self::Save => "[ Save mailbox ]",
             Self::SetPassword => "[ Set app password ]",
@@ -79,7 +87,12 @@ impl Row {
     pub fn is_text(self) -> bool {
         matches!(
             self,
-            Self::Host | Self::Port | Self::Username | Self::ClientId | Self::TrustedIds
+            Self::Host
+                | Self::Port
+                | Self::Username
+                | Self::ClientId
+                | Self::Tenant
+                | Self::TrustedIds
         )
     }
 }
@@ -100,6 +113,8 @@ impl Credentials {
             SecretKind::AppPassword => self.app_password = present,
             SecretKind::OAuthRefreshToken => self.refresh_token = present,
             SecretKind::OAuthClientSecret => self.client_secret = present,
+            // Не учётные данные ящика: в форме не показывается.
+            SecretKind::HeaderCacheKey | SecretKind::MessageIdKey => {}
         }
     }
 }
@@ -113,6 +128,8 @@ pub struct MailboxForm {
     pub username: String,
     pub auth: AuthMethod,
     pub client_id: String,
+    /// Арендатор Microsoft; пусто — [`MICROSOFT_DEFAULT_TENANT`].
+    pub tenant: String,
     /// Через запятую.
     pub trusted_ids: String,
     /// Одобренные настройки; `None` — ящик не настроен или не одобрен. Только с ними TUI
@@ -132,9 +149,10 @@ pub struct MailboxForm {
     pub dirs_note: Option<String>,
 }
 
-pub const PROVIDERS: [Provider; 4] = [
+pub const PROVIDERS: [Provider; 5] = [
     Provider::Yandex,
     Provider::Gmail,
+    Provider::Outlook,
     Provider::Icloud,
     Provider::Custom,
 ];
@@ -143,6 +161,7 @@ pub fn provider_title(provider: Provider) -> &'static str {
     match provider {
         Provider::Yandex => "Yandex",
         Provider::Gmail => "Gmail",
+        Provider::Outlook => "Outlook / Microsoft 365",
         Provider::Icloud => "iCloud",
         Provider::Custom => "Other (custom server)",
     }
@@ -174,6 +193,7 @@ impl MailboxForm {
             username: String::new(),
             auth: AuthMethod::AppPassword,
             client_id: String::new(),
+            tenant: String::new(),
             trusted_ids: String::new(),
             saved: None,
             unapproved: None,
@@ -207,6 +227,7 @@ impl MailboxForm {
         self.username = account.username.clone();
         self.auth = account.auth;
         self.client_id = account.oauth_client_id.clone().unwrap_or_default();
+        self.tenant = account.oauth_tenant.clone().unwrap_or_default();
         self.trusted_ids = account.authserv_ids.join(", ");
     }
 
@@ -221,10 +242,15 @@ impl MailboxForm {
         ];
         if self.auth == AuthMethod::OAuth {
             rows.push(Row::ClientId);
+            if self.provider == Provider::Outlook {
+                rows.push(Row::Tenant);
+            }
         }
         rows.extend([Row::TrustedIds, Row::Save]);
         match self.auth {
             AuthMethod::AppPassword => rows.push(Row::SetPassword),
+            // Клиент Microsoft публичный: секрета у него нет, и сервер его не отправляет.
+            AuthMethod::OAuth if self.provider == Provider::Outlook => rows.push(Row::SignIn),
             AuthMethod::OAuth => rows.extend([Row::SetClientSecret, Row::SignIn]),
         }
         rows.extend([Row::Check, Row::RemoveCredentials]);
@@ -252,6 +278,7 @@ impl MailboxForm {
             Row::Port => &self.port,
             Row::Username => &self.username,
             Row::ClientId => &self.client_id,
+            Row::Tenant => &self.tenant,
             Row::TrustedIds => &self.trusted_ids,
             _ => "",
         }
@@ -264,6 +291,7 @@ impl MailboxForm {
             Row::Port => self.port = value,
             Row::Username => self.username = value,
             Row::ClientId => self.client_id = value,
+            Row::Tenant => self.tenant = value,
             Row::TrustedIds => self.trusted_ids = value,
             _ => {}
         }
@@ -321,6 +349,7 @@ impl MailboxForm {
             .filter(|port| *port != 0)
             .ok_or_else(|| format!("invalid port `{}`: expected 1-65535", self.port))?;
         let client_id = self.client_id.trim();
+        let tenant = self.tenant.trim();
         Ok(AccountConfig {
             provider: self.provider,
             host: self.host.trim().to_owned(),
@@ -330,6 +359,10 @@ impl MailboxForm {
             // Идентификатор клиента сохраняется и при входе по паролю: так его не нужно
             // вводить заново, если владелец вернётся к OAuth.
             oauth_client_id: (!client_id.is_empty()).then(|| client_id.to_owned()),
+            // Арендатор есть только у Microsoft; как и client ID, он остаётся при входе по
+            // паролю.
+            oauth_tenant: (self.provider == Provider::Outlook && !tenant.is_empty())
+                .then(|| tenant.to_owned()),
             authserv_ids: self
                 .trusted_ids
                 .split(',')
@@ -438,6 +471,20 @@ impl MailboxForm {
                  passwords."
                     .into(),
             ),
+            (Provider::Outlook, AuthMethod::OAuth) => hints.push(format!(
+                "Register an app in Microsoft Entra (portal.azure.com, App registrations) with \
+                 the platform \"Mobile and desktop applications\" and the redirect URI \
+                 {MICROSOFT_REDIRECT_URI}; add the delegated permissions \
+                 {MICROSOFT_IMAP_SCOPE} and offline_access; paste its Application (client) \
+                 ID above. No client secret is used. Tenant: empty for \
+                 {MICROSOFT_DEFAULT_TENANT} (Outlook.com and any organization), or your \
+                 organization's tenant ID or domain for a single-tenant app."
+            )),
+            (Provider::Outlook, AuthMethod::AppPassword) => hints.push(
+                "Microsoft has turned off password sign-in to IMAP for Microsoft 365 and most \
+                 Outlook.com accounts; use OAuth (browser)."
+                    .into(),
+            ),
             (Provider::Icloud, _) => hints.push(
                 "Create an app-specific password at account.apple.com: Sign-In and Security, \
                  App-Specific Passwords."
@@ -474,6 +521,7 @@ mod tests {
             username: "user@example.com".into(),
             auth: AuthMethod::OAuth,
             oauth_client_id: Some("client.example.com".into()),
+            oauth_tenant: None,
             authserv_ids: vec!["mx.example.net".into()],
         }
     }
@@ -508,7 +556,11 @@ mod tests {
     #[test]
     fn provider_change_updates_default_host_and_drops_oauth() {
         let mut form = MailboxForm::new(Some(account()), Credentials::default());
-        form.cycle_provider(); // Gmail -> iCloud
+        form.cycle_provider(); // Gmail -> Outlook: OAuth остаётся
+        assert_eq!(form.provider, Provider::Outlook);
+        assert_eq!(form.host, "outlook.office365.com");
+        assert_eq!(form.auth, AuthMethod::OAuth);
+        form.cycle_provider(); // Outlook -> iCloud
         assert_eq!(form.provider, Provider::Icloud);
         assert_eq!(form.host, "imap.mail.me.com");
         assert_eq!(form.auth, AuthMethod::AppPassword);
@@ -559,6 +611,58 @@ mod tests {
         );
         assert_eq!(oauth_redirect_port(Provider::Yandex), YANDEX_REDIRECT_PORT);
         assert_eq!(oauth_redirect_port(Provider::Gmail), 0);
+    }
+
+    #[test]
+    fn outlook_oauth_has_a_tenant_and_no_client_secret() {
+        let mut form = MailboxForm::default();
+        form.cycle_provider(); // Yandex -> Gmail
+        form.cycle_provider(); // Gmail -> Outlook
+        assert_eq!(form.provider, Provider::Outlook);
+        assert_eq!(provider_title(form.provider), "Outlook / Microsoft 365");
+        assert_eq!(form.host, "outlook.office365.com");
+        assert!(!form.rows().contains(&Row::Tenant));
+        form.toggle_auth().unwrap();
+        let rows = form.rows();
+        assert!(rows.contains(&Row::ClientId));
+        assert!(rows.contains(&Row::Tenant));
+        assert!(rows.contains(&Row::SignIn));
+        assert!(!rows.contains(&Row::SetClientSecret));
+        assert!(Row::Tenant.is_text());
+
+        form.set_text(Row::Username, "user@example.com");
+        form.set_text(Row::ClientId, "00000000-0000-0000-0000-000000000001");
+        let account = form.to_account().unwrap();
+        assert_eq!(account.oauth_tenant, None);
+        form.set_text(Row::Tenant, " contoso.onmicrosoft.com ");
+        let account = form.to_account().unwrap();
+        assert_eq!(
+            account.oauth_tenant.as_deref(),
+            Some("contoso.onmicrosoft.com")
+        );
+        assert_eq!(
+            MailboxForm::new(Some(account.clone()), Credentials::default()).to_account(),
+            Ok(account.clone())
+        );
+        // Смена арендатора — изменение ящика (одобряется заново).
+        let mut changed = MailboxForm::new(Some(account), Credentials::default());
+        changed.set_text(Row::Tenant, "organizations");
+        assert!(changed.is_dirty());
+
+        // У других провайдеров арендатора нет.
+        form.cycle_provider(); // Outlook -> iCloud
+        assert_eq!(form.to_account().unwrap().oauth_tenant, None);
+
+        let outlook = MailboxForm {
+            provider: Provider::Outlook,
+            auth: AuthMethod::OAuth,
+            ..MailboxForm::default()
+        };
+        let hint = &outlook.hints()[0];
+        assert!(hint.contains("http://localhost"), "{hint}");
+        assert!(hint.contains("IMAP.AccessAsUser.All"), "{hint}");
+        assert!(hint.contains("offline_access"), "{hint}");
+        assert_eq!(oauth_redirect_port(Provider::Outlook), 0);
     }
 
     #[test]

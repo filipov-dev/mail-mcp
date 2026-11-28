@@ -6,19 +6,39 @@
 //! - [`Mode::All`]: разрешены все письма подключённых папок.
 //!
 //! Разрешённое письмо отдаётся целиком: встроенных запретов и вырезания секретов нет.
-//! Решение принимается только по заголовкам и папке, до скачивания текста письма.
+//! Решение принимается по заголовкам и папке, до скачивания текста письма ([`evaluate`]).
+//! Исключение — правила с условием на текст письма ([`Field::Text`]): текст нужен, только
+//! если письмо не разрешено по заголовкам, а у такого правила выполнены все остальные
+//! условия ([`needs_text`]); тогда решение — [`evaluate_with_text`].
+
+use std::fmt;
 
 use mail_api::message::MessageHeaders;
 use serde::{Deserialize, Serialize};
 
 mod check;
+pub mod marks;
 mod matching;
+pub mod prefilter;
 mod widen;
 
-pub use check::{MAX_VALUE_CHARS, PolicyProblem, PolicyWarning, ProblemKind, RuleWarning};
+pub use check::{
+    MAX_VALUE_CHARS, PolicyProblem, PolicyWarning, ProblemKind, RuleWarning, regex_error,
+};
+pub use marks::{Mark, MarkKind, MarkProblem, MarkWarning, MarkedMessage};
 
 /// Текущая версия формата политики.
+///
+/// Новые поля и проверки условий (текст письма, регулярные выражения) формат не меняют:
+/// это новые варианты [`Field`] и [`Op`]. Старая версия программы не разбирает политику с
+/// незнакомым вариантом и действует по минимальной политике (агенту не видно ничего), а
+/// не понимает новое условие по-своему. Поднимать формат нужно для изменений, которые
+/// старая версия прочитала бы без ошибки, но иначе: новое поле условия или правила, смена
+/// смысла существующего значения.
 pub const POLICY_FORMAT: u32 = 1;
+
+/// Сколько символов текста письма проверяется условием [`Field::Text`].
+pub const TEXT_CHECK_CHARS: usize = 1_000_000;
 
 /// Режим выдачи писем.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -40,6 +60,9 @@ pub struct Policy {
     pub mode: Mode,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Ручные отметки писем и цепочек ([`marks`]): разрешают письма и без правила.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Mark>,
 }
 
 impl Default for Policy {
@@ -48,6 +71,7 @@ impl Default for Policy {
             format: POLICY_FORMAT,
             mode: Mode::Rules,
             rules: Vec::new(),
+            marks: Vec::new(),
         }
     }
 }
@@ -82,18 +106,37 @@ pub enum Field {
     Recipient,
     /// Папка (или метка Gmail); с `include_subfolders` — вместе с вложенными.
     Folder,
-    /// Тема: целое слово.
+    /// Тема: целое слово (или регулярное выражение — [`Op::MatchesRegex`]).
     Subject,
+    /// Текст письма: целое слово. Текст скачивается только для писем, у которых выполнены
+    /// все остальные условия правила ([`needs_text`]).
+    Text,
 }
 
 /// Проверка условия.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
-    /// Совпадает хотя бы с одним значением (для темы — содержит хотя бы одно слово).
+    /// Совпадает хотя бы с одним значением (для темы и текста — содержит хотя бы одно слово).
     Matches,
-    /// Не совпадает ни с одним значением (для темы — не содержит ни одного слова).
+    /// Не совпадает ни с одним значением (для темы и текста — не содержит ни одного слова).
     NotMatches,
+    /// Только для темы: совпадает хотя бы с одним регулярным выражением.
+    MatchesRegex,
+    /// Только для темы: не совпадает ни с одним регулярным выражением.
+    NotMatchesRegex,
+}
+
+impl Op {
+    /// Проверка-исключение: «не совпадает», «не содержит».
+    pub fn is_negative(self) -> bool {
+        matches!(self, Self::NotMatches | Self::NotMatchesRegex)
+    }
+
+    /// Значения — регулярные выражения.
+    pub fn is_regex(self) -> bool {
+        matches!(self, Self::MatchesRegex | Self::NotMatchesRegex)
+    }
 }
 
 /// Условие правила.
@@ -122,6 +165,50 @@ pub struct MessageContext<'a> {
     pub sender_verified: bool,
 }
 
+/// Текст письма для условий [`Field::Text`]: слова после той же нормализации, что у темы.
+/// Сам текст не хранится; `Debug` не показывает слова (текст не должен попасть в логи).
+#[derive(Clone, Default)]
+pub struct MessageText {
+    words: Vec<String>,
+    /// Текст прочитан целиком: письмо не обрезано по размеру и разобралось, текст не
+    /// обрезан по [`TEXT_CHECK_CHARS`]. Без этого «не содержит» не доказано.
+    complete: bool,
+}
+
+impl MessageText {
+    /// Текст `text`; `complete` — текст письма полный (см. [`MessageText`]).
+    pub fn new(text: &str, complete: bool) -> Self {
+        Self {
+            words: matching::phrase_words(text),
+            complete,
+        }
+    }
+
+    /// Текст из письма целиком (`truncated` — письмо обрезано по размеру при скачивании).
+    /// Письмо, которое не разобралось, — пустой неполный текст: «содержит» и «не содержит»
+    /// для него не выполняются.
+    pub fn from_message(raw: &[u8], truncated: bool) -> Self {
+        match mail_api::parse::try_parse_message(raw, TEXT_CHECK_CHARS) {
+            Some(parsed) => Self::new(&parsed.text, !truncated && !parsed.text_truncated),
+            None => Self::default(),
+        }
+    }
+
+    /// Текст прочитан целиком.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+}
+
+impl fmt::Debug for MessageText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageText")
+            .field("words", &self.words.len())
+            .field("complete", &self.complete)
+            .finish()
+    }
+}
+
 /// Почему письмо разрешено или скрыто.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -130,6 +217,8 @@ pub enum Reason {
     AllMode,
     /// Сработало правило (первое подошедшее по порядку списка).
     Rule { id: String, name: String },
+    /// Письмо отметил владелец ([`marks`]); правила не подошли.
+    Mark { id: String, label: String },
     /// Ни одно правило не подошло.
     NoRule,
 }
@@ -161,10 +250,47 @@ pub fn evaluate(policy: &Policy, message: &MessageContext<'_>) -> Decision {
                 name: rule.name.clone(),
             },
         },
-        None => Decision {
-            allowed: false,
-            reason: Reason::NoRule,
+        None => marks::decide(&policy.marks, message.headers),
+    }
+}
+
+/// Нужен ли текст письма для решения: письмо не разрешено по заголовкам ([`evaluate`]), но
+/// у какого-то действующего правила с условием на текст выполнены все условия по
+/// заголовкам и папке. Только для таких писем текст скачивается и проверяется
+/// [`evaluate_with_text`]; остальные письма остаются скрытыми без скачивания.
+pub fn needs_text(policy: &Policy, message: &MessageContext<'_>) -> bool {
+    policy.mode == Mode::Rules
+        && policy
+            .rules
+            .iter()
+            .any(|rule| rule.needs_text() && rule.matches_without_text(message))
+        && !evaluate(policy, message).allowed
+}
+
+/// Решение о письме с его текстом: как [`evaluate`], но правила с условием на текст
+/// проверяются по `text`. Если письмо разрешено и без текста, решение — от [`evaluate`].
+pub fn evaluate_with_text(
+    policy: &Policy,
+    message: &MessageContext<'_>,
+    text: &MessageText,
+) -> Decision {
+    let decision = evaluate(policy, message);
+    if decision.allowed || policy.mode != Mode::Rules {
+        return decision;
+    }
+    match policy
+        .rules
+        .iter()
+        .find(|rule| rule.matches_with_text(message, Some(text)))
+    {
+        Some(rule) => Decision {
+            allowed: true,
+            reason: Reason::Rule {
+                id: rule.id.clone(),
+                name: rule.name.clone(),
+            },
         },
+        None => decision,
     }
 }
 
@@ -179,8 +305,11 @@ pub fn evaluate(policy: &Policy, message: &MessageContext<'_>) -> Decision {
 ///   той же или более строгой форме (подробно — в [`Condition::narrower_or_equal`]); лишние
 ///   условия в `new` только сужают правило.
 ///
-/// Удаление и выключение правил расширением не считаются.
+/// Удаление и выключение правил расширением не считаются. Отметки — [`marks::widens`].
 pub fn widens(old: &Policy, new: &Policy) -> bool {
+    if (old.mode, new.mode) == (Mode::Rules, Mode::Rules) && marks::widens(&old.marks, &new.marks) {
+        return true;
+    }
     match (old.mode, new.mode) {
         (Mode::All, _) => false,
         (_, Mode::All) => true,
@@ -199,12 +328,40 @@ pub fn widens(old: &Policy, new: &Policy) -> bool {
 }
 
 impl Rule {
-    /// Подходит ли письмо под правило: правило включено, у него есть условия и выполнены
-    /// все условия.
+    /// Подходит ли письмо под правило без его текста: правило включено, у него есть
+    /// условия и выполнены все условия. Условие на текст без текста не выполняется.
     pub fn matches(&self, message: &MessageContext<'_>) -> bool {
+        self.matches_with_text(message, None)
+    }
+
+    /// Как [`Rule::matches`], но условия на текст проверяются по `text` (`None` — текста
+    /// нет, такие условия не выполняются).
+    pub fn matches_with_text(
+        &self,
+        message: &MessageContext<'_>,
+        text: Option<&MessageText>,
+    ) -> bool {
         self.enabled
             && !self.conditions.is_empty()
-            && self.conditions.iter().all(|c| c.holds(message))
+            && self
+                .conditions
+                .iter()
+                .all(|c| c.holds_with_text(message, text))
+    }
+
+    /// Есть ли в правиле условие на текст письма.
+    pub fn needs_text(&self) -> bool {
+        self.conditions.iter().any(|c| c.field == Field::Text)
+    }
+
+    /// Правило действует и выполнены все его условия, кроме условий на текст.
+    fn matches_without_text(&self, message: &MessageContext<'_>) -> bool {
+        self.is_effective()
+            && self
+                .conditions
+                .iter()
+                .filter(|c| c.field != Field::Text)
+                .all(|c| c.holds(message))
     }
 
     /// Может ли правило разрешить хоть одно письмо: включено, есть условия и у каждого
@@ -245,13 +402,39 @@ impl Condition {
     /// - Получатель: любой адрес из To, Cc и `Delivered-To`; [`Op::NotMatches`] при пустом
     ///   списке адресов не выполняется.
     /// - Папка: папка письма или любая его метка Gmail.
-    /// - Тема: фраза целыми словами подряд.
+    /// - Тема: фраза целыми словами подряд; с [`Op::MatchesRegex`] — регулярное выражение.
+    /// - Текст: без текста письма не выполняется (см. [`Condition::holds_with_text`]).
     pub fn holds(&self, message: &MessageContext<'_>) -> bool {
+        self.holds_with_text(message, None)
+    }
+
+    /// Как [`Condition::holds`], но условие на текст проверяется по `text`: «содержит» —
+    /// фраза есть в тексте; «не содержит» — фразы нет и текст прочитан целиком (иначе не
+    /// доказано, и условие не выполняется). Без текста (`None`) условие на текст не
+    /// выполняется.
+    pub fn holds_with_text(
+        &self,
+        message: &MessageContext<'_>,
+        text: Option<&MessageText>,
+    ) -> bool {
         let compiled = matching::Compiled::new(self);
         if compiled.is_empty() {
             return false;
         }
         let fields = &message.headers.fields;
+        if let matching::Compiled::Text(phrases) = &compiled {
+            let Some(text) = text else {
+                return false;
+            };
+            let found = phrases
+                .iter()
+                .any(|phrase| matching::contains_phrase(&text.words, phrase));
+            return match self.op {
+                Op::Matches => found,
+                Op::NotMatches => !found && text.complete,
+                Op::MatchesRegex | Op::NotMatchesRegex => false,
+            };
+        }
         match (self.op, &compiled) {
             (Op::Matches, matching::Compiled::Address(patterns)) if self.field == Field::Sender => {
                 (!self.require_verified || message.sender_verified)
@@ -270,10 +453,7 @@ impl Condition {
             }
             (op, compiled) => {
                 let found = self.any_value_matches(compiled, message);
-                match op {
-                    Op::Matches => found,
-                    Op::NotMatches => !found,
-                }
+                if op.is_negative() { !found } else { found }
             }
         }
     }
@@ -330,6 +510,15 @@ impl Condition {
                     .iter()
                     .any(|phrase| matching::contains_phrase(&words, phrase))
             }
+            matching::Compiled::Regex(regexes) => {
+                // Тема как есть (после декодирования RFC 2047): без нормализации и без
+                // срезания префиксов ответа — выражение пишет владелец, и оно должно
+                // проверять ровно то, что он видит в теме.
+                let subject = fields.subject.as_deref().unwrap_or("");
+                regexes.iter().any(|regex| regex.is_match(subject))
+            }
+            // Текст проверяется в `holds_with_text`.
+            matching::Compiled::Text(_) => false,
         }
     }
 
@@ -358,9 +547,10 @@ impl Condition {
             _ => true,
         };
         flags
-            && match self.op {
-                Op::Matches => widen::values_covered(&narrow, &wide),
-                Op::NotMatches => widen::values_covered(&wide, &narrow),
+            && if self.op.is_negative() {
+                widen::values_covered(&wide, &narrow)
+            } else {
+                widen::values_covered(&narrow, &wide)
             }
     }
 }

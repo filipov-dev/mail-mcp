@@ -1,7 +1,7 @@
 //! Отрисовка TUI. Секреты не показываются: о пароле и токенах — только «stored / not set».
 
 use mail_api::account::AuthMethod;
-use mail_mcp_core::policy::Mode;
+use mail_mcp_core::policy::{Condition, Field, Mode, regex_error};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
@@ -12,6 +12,7 @@ use super::app::{App, Detail, Focus, Prompt, Tab};
 use super::backend::BIN;
 use super::journal;
 use super::mailbox::{Row, auth_title, provider_title};
+use super::preview::condition_matches;
 use super::rules::{
     self, CondRow, View, condition_summary, field_hint, field_title, flag_title, flag_value,
     op_title, rule_summary,
@@ -47,6 +48,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             opened,
         }) => draw_oauth(frame, url, redirect_uri, *opened),
         Some(Prompt::Preview) => draw_preview(frame, app),
+        Some(Prompt::Marks { selected }) => super::marks::draw(frame, app, *selected),
+        Some(Prompt::Import(view)) => super::transfer::draw(frame, app, view),
         Some(Prompt::Input { .. }) | None => {}
     }
 }
@@ -74,7 +77,16 @@ fn key_hints(app: &App) -> &'static str {
         (Some(Prompt::Confirm { .. }), ..) => "y yes · n no",
         (Some(Prompt::PickFolder { .. }), ..) => "↑↓ folder · Enter add · Esc close",
         (Some(Prompt::OAuth { .. }), ..) => "Esc cancel the sign-in",
-        (Some(Prompt::Preview), ..) => "↑↓ message · f folder · g reload · Esc close",
+        (Some(Prompt::Preview), ..) => {
+            "↑↓ message · m mark message · t mark thread · x unmark · f folder · g reload · Esc \
+             close"
+        }
+        (Some(Prompt::Marks { .. }), ..) => {
+            "↑↓ mark · d remove · r new replies on/off · Esc close (save the rules with s)"
+        }
+        (Some(Prompt::Import(_)), ..) => {
+            "a add · r replace · ↑↓ scroll · Enter apply to the draft · Esc cancel"
+        }
         (None, Focus::Profiles, _) => {
             "↑↓ profile · → open · n new · D delete · Tab/1-4 tab · F5 reload · q quit"
         }
@@ -91,11 +103,12 @@ fn key_hints(app: &App) -> &'static str {
             }
             _ => {
                 "↑↓ · Enter mode/open rule · a add · Space on/off · d delete · s save · u revert · \
-                 v preview"
+                 v preview · M marks · e export · i import"
             }
         },
         (None, Focus::Details, Tab::Journal) => {
-            "↑↓ · t tool · f sender · x clear · g refresh · r retention · p prune · ← back"
+            "↑↓ · t tool · f sender · x clear · g refresh · r retention · p prune · c cache on/off \
+             · e erase cache · ← back"
         }
         (None, Focus::Details, Tab::Clients) => "← profiles",
     }
@@ -366,7 +379,7 @@ fn rules_list_lines<'a>(
         lines.push(Line::from(format!(" ! {warning}")).yellow());
     }
     lines.push(Line::from(""));
-    if editor.draft.rules.is_empty() {
+    if editor.draft.rules.is_empty() && editor.draft.marks.is_empty() {
         lines.push(Line::from(" No rules: no message is visible. Press a to add one.").dim());
     }
     for (index, rule) in editor.draft.rules.iter().enumerate() {
@@ -382,6 +395,8 @@ fn rules_list_lines<'a>(
         spans.push(if rule.enabled { summary } else { summary.dim() });
         lines.push(Line::from(spans));
     }
+    lines.push(Line::from(""));
+    lines.push(super::marks::rules_line(&editor.draft.marks));
     lines
 }
 
@@ -450,7 +465,7 @@ fn condition_lines<'a>(
         let line = match row {
             CondRow::Field => Line::from(vec![
                 Span::from(format!(" Field: {}", field_title(c.field))).style(style),
-                Span::from(format!("   {}", field_hint(c.field))).dim(),
+                Span::from(format!("   {}", field_hint(c.field, c.op))).dim(),
             ]),
             CondRow::Check => {
                 Line::from(format!(" Check: {}", op_title(c.field, c.op))).style(style)
@@ -469,14 +484,18 @@ fn condition_lines<'a>(
                 } else {
                     "       OR "
                 };
-                Line::from(vec![
+                let text = c.values.get(*value).map(String::as_str).unwrap_or("");
+                let mut spans = vec![
                     Span::from(prefix).cyan(),
-                    Span::from(format!(
-                        "\"{}\"",
-                        c.values.get(*value).map(String::as_str).unwrap_or("")
-                    ))
-                    .style(style),
-                ])
+                    Span::from(format!("\"{text}\"")).style(style),
+                ];
+                // Ошибка выражения — сразу у значения: в панели Check только номер значения.
+                if c.op.is_regex()
+                    && let Some(error) = regex_error(text)
+                {
+                    spans.push(Span::from(format!("  ✗ {error}")).red());
+                }
+                Line::from(spans)
             }
             CondRow::AddValue => {
                 let text = if c.values.is_empty() {
@@ -499,6 +518,7 @@ fn condition_lines<'a>(
             );
         }
     }
+    lines.extend(condition_preview_lines(app, c));
     if c.field == mail_mcp_core::policy::Field::Folder {
         lines.push(Line::from(""));
         lines.push(
@@ -518,18 +538,67 @@ fn condition_lines<'a>(
     lines
 }
 
+/// Совпадения условия на письмах загруженного предпросмотра (`v`): видно, что ловит
+/// выражение или слово, до сохранения.
+fn condition_preview_lines(app: &App, c: &Condition) -> Vec<Line<'static>> {
+    let Some(data) = app
+        .detail
+        .as_ref()
+        .and_then(|d| d.preview.as_ref())
+        .and_then(|p| p.result.as_ref().ok())
+    else {
+        return vec![
+            Line::from(""),
+            Line::from(" v: load the preview to see which messages this condition matches.").dim(),
+        ];
+    };
+    let found = condition_matches(c, data);
+    let scope = if c.field == Field::Text {
+        format!(
+            "{} of {} loaded messages with a downloaded text",
+            found.holds, found.with_text
+        )
+    } else {
+        format!("{} of {} loaded messages", found.holds, found.total)
+    };
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(format!(" Preview of `{}`: holds for {scope}", data.folder)).dim(),
+    ];
+    for subject in found.examples {
+        lines.push(Line::from(format!("   · {subject}")).dim());
+    }
+    if c.field == Field::Text {
+        lines.push(
+            Line::from(
+                " Texts are downloaded only for messages that a text rule needs; g in the \
+                 preview reloads them for the current rules.",
+            )
+            .dim(),
+        );
+    }
+    lines
+}
+
 fn draw_journal(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
     let view = &detail.journal;
     let [head, list] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(area);
     let retention = detail
         .retention_days()
         .map_or("-".to_owned(), |d| format!("{d} days"));
+    let cache = match detail.header_cache() {
+        _ if detail.header_cache_unapproved() => "not approved, c to approve",
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "-",
+    };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
                 Span::from(" Filter: ").bold(),
                 Span::from(view.filter_summary()),
                 Span::from(format!("   Retention: {retention}")),
+                Span::from(format!("   Header cache: {cache}")),
             ]),
             Line::from(" Messages given to the agent, newest first. Times are UTC.").dim(),
         ]),
@@ -702,7 +771,11 @@ fn draw_preview(frame: &mut Frame<'_>, app: &App) {
                 rows.len()
             ))
             .bold(),
-            Line::from(" Headers only; message texts are not downloaded. Times are UTC.").dim(),
+            Line::from(
+                " Headers; texts only of messages that a text rule needs, kept in memory. \
+                 Times are UTC.",
+            )
+            .dim(),
         ]),
         head,
     );
@@ -947,6 +1020,39 @@ mod tests {
     }
 
     #[test]
+    fn renders_marks_and_import() {
+        use mail_mcp_core::policy::marks::message_mark;
+
+        let mut app = app();
+        app.tab = Tab::Rules;
+        app.focus = Focus::Details;
+        assert!(render(&app).contains("No marked messages"));
+        let headers = crate::tui::marks::tests::mail("INBOX", 1, "a@example.com", "Plan", &[]);
+        let mark = message_mark("mark-1".into(), &headers, 0).unwrap();
+        app.detail.as_mut().unwrap().policy.draft.marks.push(mark);
+        let screen = render(&app);
+        assert!(screen.contains("1 message(s) marked by hand"), "{screen}");
+        app.prompt = Some(Prompt::Marks { selected: 0 });
+        let screen = render(&app);
+        assert!(
+            screen.contains("[message] \"Plan\"  1 message(s) in INBOX"),
+            "{screen}"
+        );
+        assert!(screen.contains("r new replies"), "{screen}");
+        app.prompt = Some(Prompt::Import(Box::new(crate::tui::transfer::ImportView {
+            profile: "work".into(),
+            path: "rules.json".into(),
+            rules: vec![crate::tui::preview::tests::verified_rule()],
+            replace: false,
+            scroll: 0,
+        })));
+        let screen = render(&app);
+        assert!(screen.contains("Import rules · rules.json"), "{screen}");
+        assert!(screen.contains("+ Boss: Sender matches"), "{screen}");
+        assert!(screen.contains("asks for Touch ID"), "{screen}");
+    }
+
+    #[test]
     fn verified_sender_flag_explains_domain_only() {
         let mut app = app();
         app.tab = Tab::Rules;
@@ -971,5 +1077,47 @@ mod tests {
         let screen = render(&app);
         assert!(screen.contains("not approved: save to approve"), "{screen}");
         assert!(screen.contains("user@example.com"), "{screen}");
+    }
+
+    #[test]
+    fn condition_editor_shows_regex_errors_and_matches() {
+        let mut app = app();
+        app.tab = Tab::Rules;
+        app.focus = Focus::Details;
+        let detail = app.detail.as_mut().unwrap();
+        let mut rule = crate::tui::preview::tests::verified_rule();
+        rule.conditions.push(mail_mcp_core::policy::Condition {
+            field: Field::Subject,
+            op: mail_mcp_core::policy::Op::MatchesRegex,
+            values: vec!["(unclosed".into(), "^(report|weekly)$".into()],
+            require_verified: false,
+            include_subfolders: false,
+        });
+        detail.policy.draft.rules.push(rule);
+        detail.policy.view = View::Condition {
+            rule: 0,
+            condition: 1,
+            selected: 0,
+        };
+        let screen = render(&app);
+        assert!(screen.contains("Check: matches regex"), "{screen}");
+        assert!(
+            screen.contains("✗ invalid regular expression: unclosed group"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("the regular expression is not valid"),
+            "{screen}"
+        );
+        assert!(screen.contains("v: load the preview"), "{screen}");
+
+        app.set_preview("work", "INBOX", Ok(crate::tui::preview::tests::data()));
+        app.prompt = None;
+        let screen = render(&app);
+        assert!(
+            screen.contains("Preview of `INBOX`: holds for 2 of 3 loaded messages"),
+            "{screen}"
+        );
+        assert!(screen.contains("· Weekly"), "{screen}");
     }
 }

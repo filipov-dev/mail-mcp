@@ -3,6 +3,7 @@
 //! Состояние TUI ([`super::app::App`]) работает только через трейт [`Backend`], поэтому
 //! тесты не трогают терминал, системное хранилище, Touch ID и сеть.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,15 +12,18 @@ use mail_api::account::{AccountConfig, AuthMethod};
 use mail_api::authres::account_sender_verified;
 use mail_api::credentials::{CredentialStore, KeyringCredentialStore, PasswordAuth, SecretKind};
 use mail_api::imap::{ImapOptions, ImapStore};
+use mail_api::message::MessageHeaders;
 use mail_api::oauth::OAuthAuth;
 use mail_api::store::{MailStore as _, ServerSearch};
 use mail_mcp_core::journal::{FileJournal, Journal as _, JournalEntry, JournalFilter};
-use mail_mcp_core::policy::Policy;
+use mail_mcp_core::policy::{MessageText, Policy};
+use mail_mcp_core::server::DEFAULT_MAX_MESSAGE_BYTES;
 use mcp_kit::approval;
 use mcp_kit::registrations::{self, ConfigPaths, Found, ServerIdentity};
 
 use super::input::SecretText;
 use super::mailbox::Credentials;
+use super::marks::thread_searches;
 use super::preview::{self, PreviewData, PreviewMessage};
 use crate::approved::{self, LoadedValue, Saved};
 use crate::profiles::{Profile, ProfileRepo};
@@ -47,6 +51,8 @@ pub struct ProfileData {
     pub policy: LoadedValue<Policy>,
     /// Каталоги `allow_path` не одобрены (macOS) или одобрение не читается.
     pub dirs_note: Option<String>,
+    /// Одобрен ли кэш заголовков; `None` — одобрение не читается.
+    pub header_cache_approved: Option<bool>,
 }
 
 /// Результат проверки подключения.
@@ -80,6 +86,12 @@ pub trait Backend {
     fn prune_journal(&self, profile: &str, before: i64) -> Result<usize, String>;
     /// Меняет срок хранения журнала в `profiles.toml`.
     fn save_retention(&self, profile: &str, days: u32) -> Result<(), String>;
+    /// Включает кэш заголовков писем (одобрение владельца — macOS: Touch ID или пароль, ключ
+    /// шифрования в системном хранилище, `profiles.toml`) или выключает его (без запроса;
+    /// кэш и ключ стираются). Отказ — ошибка, ничего не меняется.
+    fn save_header_cache(&self, profile: &str, enabled: bool) -> Result<(), String>;
+    /// Стирает кэш заголовков писем профиля вместе с ключом (следующий сервер создаст новый).
+    fn erase_header_cache(&self, profile: &str) -> Result<(), String>;
     /// Сохраняет каталоги `allow_path`: сначала одобрение прав (macOS: Touch ID или пароль,
     /// на других ОС без запроса), затем `profiles.toml`. Отказ — ошибка, файл не меняется.
     /// Возвращает сохранённые каталоги (после разрешения ссылок) и был ли запрос.
@@ -93,15 +105,28 @@ pub trait Backend {
         account: &AccountConfig,
     ) -> impl Future<Output = Result<CheckResult, String>>;
     /// Заголовки последних `limit` писем папки (новые первыми) для предпросмотра политики.
-    /// Тексты писем не скачиваются, журнал выдачи не пишется: это экран владельца.
+    /// Текст скачивается только у писем, которым его требует правило `policy` с условием
+    /// на текст (как у сервера); журнал выдачи не пишется: это экран владельца.
     fn preview(
         &self,
         profile: &str,
         account: &AccountConfig,
         folder: &str,
         limit: usize,
+        policy: &Policy,
     ) -> impl Future<Output = Result<PreviewData, String>>;
+    /// Заголовки писем цепочки `original` для ручной отметки: из папки письма, папки
+    /// отправленных и «Вся почта» (Gmail). Тексты не скачиваются, журнал не пишется.
+    fn thread_messages(
+        &self,
+        profile: &str,
+        account: &AccountConfig,
+        original: &MessageHeaders,
+    ) -> impl Future<Output = Result<Vec<MessageHeaders>, String>>;
 }
+
+/// Сколько писем цепочки читать из одной папки (самые новые).
+const MAX_THREAD_SCAN: usize = 500;
 
 /// Настоящие файлы, системное хранилище и IMAP.
 pub struct SystemBackend {
@@ -216,7 +241,7 @@ impl Backend for SystemBackend {
             }
         };
         let mut credentials = Credentials::default();
-        for kind in SecretKind::ALL {
+        for kind in SecretKind::LOGIN {
             match self.store.get(profile, kind) {
                 // Значение сразу освобождается (и затирается): TUI нужно только наличие.
                 Ok(value) => credentials.set(kind, value.is_some()),
@@ -235,6 +260,7 @@ impl Backend for SystemBackend {
             credentials,
             policy: approved::load_policy(profile),
             dirs_note,
+            header_cache_approved: approved::load_header_cache(profile).ok(),
         }
     }
 
@@ -302,6 +328,33 @@ impl Backend for SystemBackend {
         self.repo.save(profile, &data).map_err(chain)
     }
 
+    fn save_header_cache(&self, profile: &str, enabled: bool) -> Result<(), String> {
+        let Some(mut data) = self.repo.get(profile).map_err(chain)? else {
+            return Err("save the mailbox first".into());
+        };
+        let path = self.repo.cache_path(profile).map_err(chain)?;
+        if enabled {
+            // Сначала одобрение: отказ ничего не меняет.
+            approved::save_header_cache(profile, true).map_err(chain)?;
+            crate::cache::load_or_create_key(self.store.as_ref(), profile, &path).map_err(chain)?;
+        } else {
+            // Сначала одобренное значение: работающие серверы перестают писать в кэш на
+            // следующем вызове.
+            approved::save_header_cache(profile, false).map_err(chain)?;
+        }
+        data.header_cache = enabled;
+        self.repo.save(profile, &data).map_err(chain)?;
+        if !enabled {
+            crate::cache::forget(self.store.as_ref(), profile, &path).map_err(chain)?;
+        }
+        Ok(())
+    }
+
+    fn erase_header_cache(&self, profile: &str) -> Result<(), String> {
+        let path = self.repo.cache_path(profile).map_err(chain)?;
+        crate::cache::forget(self.store.as_ref(), profile, &path).map_err(chain)
+    }
+
     fn registrations(&self) -> Found {
         let cwd = std::env::current_dir().ok();
         registrations::find(
@@ -346,6 +399,7 @@ impl Backend for SystemBackend {
         account: &AccountConfig,
         folder: &str,
         limit: usize,
+        policy: &Policy,
     ) -> Result<PreviewData, String> {
         let store = self.imap(profile, account)?;
         let result = async {
@@ -365,24 +419,90 @@ impl Backend for SystemBackend {
                 .await
                 .map_err(text)?;
             let last = &uids.uids[uids.uids.len().saturating_sub(limit)..];
-            // Только заголовки (`BODY.PEEK[HEADER...]`): тексты писем не скачиваются.
+            // Заголовки (`BODY.PEEK[HEADER...]`); текст — только если он нужен правилу.
             let headers = store
                 .headers(&name, uids.uid_validity, last)
                 .await
                 .map_err(text)?;
-            let messages = headers
-                .into_iter()
-                .rev()
-                .map(|headers| PreviewMessage {
+            let mut messages = Vec::with_capacity(headers.len());
+            for headers in headers.into_iter().rev() {
+                let mut message = PreviewMessage {
                     sender_verified: account_sender_verified(&headers.fields, account),
                     headers,
-                })
-                .collect();
+                    text: None,
+                };
+                if message.needs_text(policy, delimiter.as_deref()) {
+                    // `BODY.PEEK[]`: письмо не помечается прочитанным; в памяти остаются
+                    // только слова текста.
+                    message.text = store
+                        .raw_message(&message.headers.id, DEFAULT_MAX_MESSAGE_BYTES)
+                        .await
+                        .map_err(text)?
+                        .map(|raw| MessageText::from_message(&raw.bytes, raw.truncated));
+                }
+                messages.push(message);
+            }
             Ok(PreviewData {
                 folder: name,
                 delimiter,
                 messages,
             })
+        }
+        .await;
+        store.disconnect().await;
+        result
+    }
+
+    async fn thread_messages(
+        &self,
+        profile: &str,
+        account: &AccountConfig,
+        original: &MessageHeaders,
+    ) -> Result<Vec<MessageHeaders>, String> {
+        let store = self.imap(profile, account)?;
+        let result = async {
+            let folders = store.folders().await.map_err(text)?;
+            let special = |name: &str| {
+                folders.iter().find(|f| {
+                    f.selectable
+                        && f.special_use
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                })
+            };
+            let mut names: Vec<String> = vec![original.id.folder.clone()];
+            for folder in [special("\\Sent"), special("\\All")].into_iter().flatten() {
+                if !names.iter().any(|n| preview::same_folder(n, &folder.name)) {
+                    names.push(folder.name.clone());
+                }
+            }
+            let searches = thread_searches(original);
+            let mut found = Vec::new();
+            for folder in &names {
+                let mut uid_validity = None;
+                let mut uids = BTreeSet::new();
+                for search in &searches {
+                    let result = store.uids(folder, search).await.map_err(text)?;
+                    // UIDVALIDITY сменился между запросами — только первый набор.
+                    if *uid_validity.get_or_insert(result.uid_validity) == result.uid_validity {
+                        uids.extend(result.uids);
+                    }
+                }
+                let Some(uid_validity) = uid_validity else {
+                    continue;
+                };
+                let uids: Vec<u32> = uids.into_iter().rev().take(MAX_THREAD_SCAN).collect();
+                // Только заголовки (`BODY.PEEK[HEADER...]`).
+                for chunk in uids.chunks(50) {
+                    found.extend(
+                        store
+                            .headers(folder, uid_validity, chunk)
+                            .await
+                            .map_err(text)?,
+                    );
+                }
+            }
+            Ok(found)
         }
         .await;
         store.disconnect().await;

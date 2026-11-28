@@ -17,6 +17,7 @@
 //! auth = "app_password"
 //! allow_path = ["/Users/me/Downloads/mail"]
 //! journal_retention_days = 90
+//! header_cache = true
 //! ```
 
 use std::collections::BTreeMap;
@@ -25,7 +26,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use mail_api::account::{AccountConfig, AuthMethod};
+use mail_api::account::{AccountConfig, AuthMethod, Provider};
 use mail_api::credentials::{CredentialStore, validate_profile_name};
 use mcp_kit::{AccessLevel, ProfileAccess};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,9 @@ pub const PROFILES_FILE: &str = "profiles.toml";
 
 /// Каталог журналов выдачи в каталоге данных.
 const JOURNAL_DIR: &str = "journal";
+
+/// Каталог кэша заголовков писем в каталоге данных.
+const CACHE_DIR: &str = "cache";
 
 /// Срок хранения журнала выдачи по умолчанию, дней.
 pub const DEFAULT_JOURNAL_RETENTION_DAYS: u32 = 90;
@@ -66,6 +70,14 @@ pub struct Profile {
     pub allow_path: Vec<PathBuf>,
     /// Сколько дней хранить записи журнала выдачи писем агенту.
     pub journal_retention_days: u32,
+    /// Хранить заголовки писем в локальном кэше ([`crate::cache`]). По умолчанию выключено:
+    /// в кэше и заголовки писем, скрытых правилами.
+    #[serde(skip_serializing_if = "is_false")]
+    pub header_cache: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Профиль в том виде, как он лежит в файле: известные поля и всё остальное.
@@ -81,6 +93,8 @@ struct RawProfile {
     allow_path: Vec<PathBuf>,
     #[serde(default = "default_retention")]
     journal_retention_days: u32,
+    #[serde(default)]
+    header_cache: bool,
     #[serde(flatten)]
     unknown: BTreeMap<String, toml::Value>,
 }
@@ -105,6 +119,7 @@ impl TryFrom<RawProfile> for Profile {
             account: raw.account,
             allow_path: raw.allow_path,
             journal_retention_days: raw.journal_retention_days,
+            header_cache: raw.header_cache,
         })
     }
 }
@@ -116,6 +131,7 @@ impl Profile {
             account,
             allow_path: Vec::new(),
             journal_retention_days: DEFAULT_JOURNAL_RETENTION_DAYS,
+            header_cache: false,
         }
     }
 
@@ -163,6 +179,23 @@ impl Profile {
                 None | Some("") => bail!("OAuth sign-in needs an OAuth client ID"),
                 Some(id) if has_bad_chars(id) => bail!("the OAuth client ID is invalid"),
                 Some(_) => {}
+            }
+        }
+        // Арендатор Microsoft подставляется в путь адресов OAuth.
+        if let Some(tenant) = account.oauth_tenant.as_deref() {
+            if account.provider != Provider::Outlook {
+                bail!(
+                    "the Microsoft tenant is set for provider `{}`; it is used only by the \
+                     outlook provider",
+                    provider_name(account)
+                );
+            }
+            if mail_api::oauth::check_tenant(tenant).is_err() {
+                bail!(
+                    "invalid Microsoft tenant `{}`: expected common, organizations, consumers, \
+                     a tenant ID (GUID) or a domain like contoso.onmicrosoft.com",
+                    tenant.escape_debug()
+                );
             }
         }
         for id in &account.authserv_ids {
@@ -254,6 +287,15 @@ impl ProfileRepo {
             .join(format!("{name}.jsonl")))
     }
 
+    /// Кэш заголовков писем профиля: `<данные>/cache/<профиль>.sqlite3`.
+    pub fn cache_path(&self, name: &str) -> anyhow::Result<PathBuf> {
+        validate_profile_name(name)?;
+        Ok(self
+            .data_dir
+            .join(CACHE_DIR)
+            .join(format!("{name}.sqlite3")))
+    }
+
     fn read(&self) -> anyhow::Result<ProfilesDocument> {
         let path = self.path();
         let text = match fs::read_to_string(&path) {
@@ -331,7 +373,8 @@ impl ProfileRepo {
     /// Сначала удаляются секреты и одобренные значения: если хранилище недоступно, профиль
     /// остаётся в файле и удаление можно повторить, а не теряется вместе с памятью о
     /// секретах. Они удаляются, даже если профиля в файле нет (остатки прошлых профилей).
-    /// Журнал выдачи не удаляется: это история того, что видел агент.
+    /// Кэш заголовков писем удаляется вместе с профилем. Журнал выдачи не удаляется: это
+    /// история того, что видел агент.
     pub fn remove(&self, name: &str, store: &dyn CredentialStore) -> anyhow::Result<bool> {
         self.remove_with(name, store, crate::approved::remove)
     }
@@ -349,6 +392,8 @@ impl ProfileRepo {
             .delete_all(name)
             .with_context(|| format!("failed to delete the secrets of profile `{name}`"))?;
         remove_approved(name)?;
+        crate::cache::erase(&self.cache_path(name)?)
+            .with_context(|| format!("failed to delete the header cache of profile `{name}`"))?;
         let mut document = self.read()?;
         let removed = document.profiles.remove(name).is_some();
         if removed {
@@ -359,7 +404,7 @@ impl ProfileRepo {
 }
 
 /// Создаёт каталог (и родителей); на unix новый каталог доступен только владельцу.
-fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -390,7 +435,7 @@ pub fn config_dir() -> anyhow::Result<PathBuf> {
         .context("cannot determine the user configuration directory")
 }
 
-/// Каталог данных (журналы выдачи): `~/.local/share/mail-mcp`.
+/// Каталог данных (журналы выдачи, кэш заголовков): `~/.local/share/mail-mcp`.
 ///
 /// На macOS — тоже `~/.local/share`, по той же причине, что и [`config_dir`]. На Linux
 /// учитывается `XDG_DATA_HOME`, на Windows — `%APPDATA%\mail-mcp`.
@@ -427,6 +472,7 @@ mod tests {
             username: "me@example.com".into(),
             auth: AuthMethod::AppPassword,
             oauth_client_id: None,
+            oauth_tenant: None,
             authserv_ids: vec![],
         }
     }
@@ -627,6 +673,22 @@ mod tests {
                 }),
             ),
             (
+                "invalid Microsoft tenant",
+                Profile::new(AccountConfig {
+                    provider: Provider::Outlook,
+                    oauth_tenant: Some("contoso/../evil".into()),
+                    ..account()
+                }),
+            ),
+            (
+                "used only by the outlook provider",
+                Profile::new(AccountConfig {
+                    provider: Provider::Gmail,
+                    oauth_tenant: Some("common".into()),
+                    ..account()
+                }),
+            ),
+            (
                 "authserv-id",
                 Profile::new(AccountConfig {
                     authserv_ids: vec![String::new()],
@@ -675,6 +737,24 @@ mod tests {
         oauth.validate().unwrap();
         repo.save("gmail", &oauth).unwrap();
         assert_eq!(repo.load("gmail").unwrap(), oauth);
+
+        let outlook = Profile::new(AccountConfig {
+            provider: Provider::Outlook,
+            host: "outlook.office365.com".into(),
+            auth: AuthMethod::OAuth,
+            oauth_client_id: Some("00000000-0000-0000-0000-000000000001".into()),
+            oauth_tenant: Some("contoso.onmicrosoft.com".into()),
+            ..account()
+        });
+        outlook.validate().unwrap();
+        repo.save("outlook", &outlook).unwrap();
+        assert_eq!(repo.load("outlook").unwrap(), outlook);
+        let text = std::fs::read_to_string(repo.path()).unwrap();
+        assert!(text.contains("provider = \"outlook\""), "{text}");
+        assert!(
+            text.contains("oauth_tenant = \"contoso.onmicrosoft.com\""),
+            "{text}"
+        );
     }
 
     #[test]
@@ -788,5 +868,33 @@ mod tests {
             dir.path().join("data").join("journal").join("work.jsonl")
         );
         assert_eq!(repo.path(), dir.path().join("config").join("profiles.toml"));
+        assert_eq!(
+            repo.cache_path("work").unwrap(),
+            dir.path().join("data").join("cache").join("work.sqlite3")
+        );
+        assert!(repo.cache_path("../x").is_err());
+    }
+
+    #[test]
+    fn header_cache_flag_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let mut profile = Profile::new(account());
+        assert!(!profile.header_cache);
+        repo.save("work", &profile).unwrap();
+        let text = std::fs::read_to_string(repo.path()).unwrap();
+        assert!(!text.contains("header_cache"), "{text}");
+        profile.header_cache = true;
+        repo.save("work", &profile).unwrap();
+        let text = std::fs::read_to_string(repo.path()).unwrap();
+        assert!(text.contains("header_cache = true"), "{text}");
+        assert!(repo.get("work").unwrap().unwrap().header_cache);
+
+        let cache = repo.cache_path("work").unwrap();
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"cache").unwrap();
+        let store = MemoryCredentialStore::default();
+        assert!(repo.remove_with("work", &store, |_| Ok(())).unwrap());
+        assert!(!cache.exists());
     }
 }

@@ -26,6 +26,7 @@ use crate::error::ToolError;
 use crate::files::SaveDirs;
 use crate::journal::Journal;
 use crate::jq::{JqFilter, JqRunner};
+use crate::message_id::MessageIds;
 use crate::policy_store::PolicySource;
 use crate::tools;
 
@@ -89,6 +90,10 @@ pub struct ServerConfig {
     /// передать [`JqRunner::subprocess`] со скрытой подкомандой, которая вызывает
     /// [`crate::jq::run_worker`].
     pub jq: JqRunner,
+    /// Подпись идентификаторов писем для агента. Транспорт передаёт постоянный ключ
+    /// профиля: идентификаторы переживают перезапуск процесса. По умолчанию — ключ
+    /// процесса.
+    pub message_ids: MessageIds,
 }
 
 /// MCP-сервер одного ящика.

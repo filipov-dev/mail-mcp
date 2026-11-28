@@ -38,10 +38,10 @@ use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
 use crate::MailError;
-use crate::account::AccountConfig;
+use crate::account::{AccountConfig, Provider};
 use crate::auth::{ImapAuth, ImapLogin};
 use crate::message::{Folder, MessageHeaders, MessageRef, RawMessage};
-use crate::store::{FolderUids, MailStore, ServerSearch};
+use crate::store::{FolderUids, MailStore, MessageLabels, Resolved, SearchExpr, ServerSearch};
 
 pub use mutf7::{decode as decode_mailbox_name, encode as encode_mailbox_name};
 use wire::{Arg, Limited, ResponseTooLarge};
@@ -54,6 +54,9 @@ pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Сколько писем запрашивать одним `UID FETCH` по умолчанию.
 pub const DEFAULT_FETCH_BATCH: usize = 200;
+
+/// Наибольшее число ключей в отборе (`ServerSearch::filter`); длиннее — поиск без отбора.
+const MAX_FILTER_KEYS: usize = 200;
 
 /// Запас на служебную часть ответа `FETCH` сверх тела письма.
 const FETCH_OVERHEAD: usize = 64 * 1024;
@@ -118,6 +121,9 @@ pub struct ImapStore {
     /// Имя папки (декодированное) → имя на сервере из последнего `LIST`: если сервер прислал
     /// имя не в modified UTF-7, обратное кодирование дало бы другое имя.
     wire_names: std::sync::Mutex<HashMap<String, String>>,
+    /// Строгий отбор ([`relax`]): у почтовых служб (всё, кроме [`Provider::Custom`]) поиск
+    /// идёт по индексу, а не по подстроке RFC 3501.
+    strict_search: bool,
 }
 
 impl std::fmt::Debug for ImapStore {
@@ -226,6 +232,7 @@ impl ImapStore {
             options,
             state: Mutex::new(State::default()),
             wire_names: std::sync::Mutex::new(HashMap::new()),
+            strict_search: account.provider != Provider::Custom,
         })
     }
 
@@ -411,7 +418,8 @@ impl MailStore for ImapStore {
     async fn uids(&self, folder: &str, search: &ServerSearch) -> Result<FolderUids, MailError> {
         let options = &self.options;
         let mailbox = self.wire_name(folder);
-        with_conn!(self, conn, conn.search(&mailbox, search, options))
+        let strict = self.strict_search;
+        with_conn!(self, conn, conn.search(&mailbox, search, options, strict))
     }
 
     async fn headers(
@@ -440,6 +448,24 @@ impl MailStore for ImapStore {
         let options = &self.options;
         let mailbox = self.wire_name(&id.folder);
         with_conn!(self, conn, conn.raw(id, &mailbox, max_bytes, options))
+    }
+
+    async fn labels(
+        &self,
+        folder: &str,
+        uid_validity: u32,
+        uids: &[u32],
+    ) -> Result<Vec<MessageLabels>, MailError> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let options = &self.options;
+        let mailbox = self.wire_name(folder);
+        with_conn!(
+            self,
+            conn,
+            conn.labels(&mailbox, uid_validity, uids, options)
+        )
     }
 }
 
@@ -890,6 +916,7 @@ impl Conn {
         mailbox: &str,
         search: &ServerSearch,
         options: &ImapOptions,
+        strict: bool,
     ) -> Result<FolderUids, Failure> {
         let uid_validity = match self.examine(mailbox, options).await? {
             Examined::Open { uid_validity } => uid_validity,
@@ -915,42 +942,58 @@ impl Conn {
             _ => None,
         };
 
-        let mut args: Vec<Arg<'_>> = Vec::new();
-        for (key, value) in [
-            ("FROM", &search.from),
-            ("TO", &search.to),
-            ("SUBJECT", &search.subject),
-            ("TEXT", &search.text),
-        ] {
-            if let Some(value) = value {
-                args.push(Arg::Raw(key));
-                args.push(Arg::Str(value));
+        let filter = match search.filter.as_ref() {
+            None => None,
+            Some(filter) => match relax(filter, strict || self.gmail(), true).resolve(self.gmail())
+            {
+                Resolved::Nothing => {
+                    // Отбор не пропускает ни одного письма: сервер не спрашиваем.
+                    return Ok(FolderUids {
+                        uid_validity,
+                        uids: Vec::new(),
+                    });
+                }
+                Resolved::All => None,
+                // Слишком длинная команда: сервер может её отклонить, отбора нет.
+                Resolved::Expr(expr) if expr.keys() > MAX_FILTER_KEYS => None,
+                Resolved::Expr(expr) => Some(expr),
+            },
+        };
+        let since = since.as_deref();
+        let before = before.as_deref();
+        let mut sets = Vec::new();
+        if let Some(filter) = &filter {
+            uid_sets(filter, &mut sets);
+        }
+        let mut uids = match self
+            .uid_search(
+                search_args(search, since, before, thread_id, filter.as_ref(), &sets),
+                options,
+            )
+            .await
+        {
+            // Сервер не понял отбор (`BAD`/`NO`): отбор — только оптимизация, повторяем
+            // без него.
+            Err(Failure::Rejected { .. }) if filter.is_some() => {
+                tracing::debug!("IMAP server rejected the prefilter, searching without it");
+                self.uid_search(
+                    search_args(search, since, before, thread_id, None, &[]),
+                    options,
+                )
+                .await?
             }
-        }
-        if let Some(since) = &since {
-            args.push(Arg::Raw("SINCE"));
-            args.push(Arg::Raw(since));
-        }
-        if let Some(before) = &before {
-            args.push(Arg::Raw("BEFORE"));
-            args.push(Arg::Raw(before));
-        }
-        for (name, value) in &search.header {
-            args.push(Arg::Raw("HEADER"));
-            args.push(Arg::Str(name));
-            args.push(Arg::Str(value));
-        }
-        if let Some(thread_id) = thread_id {
-            args.push(Arg::Raw("X-GM-THRID"));
-            args.push(Arg::Raw(thread_id));
-        }
-        if args.is_empty() {
-            args.push(Arg::Raw("ALL"));
-        }
-        if args.iter().any(Arg::is_non_ascii) {
-            args.insert(0, Arg::Raw("CHARSET UTF-8"));
-        }
+            other => other?,
+        };
+        uids.sort_unstable();
+        uids.dedup();
+        Ok(FolderUids { uid_validity, uids })
+    }
 
+    async fn uid_search(
+        &mut self,
+        args: Vec<Arg<'_>>,
+        options: &ImapOptions,
+    ) -> Result<Vec<u32>, Failure> {
         let mut uids = Vec::new();
         self.exec(
             "UID SEARCH",
@@ -964,9 +1007,7 @@ impl Conn {
             },
         )
         .await?;
-        uids.sort_unstable();
-        uids.dedup();
-        Ok(FolderUids { uid_validity, uids })
+        Ok(uids)
     }
 
     async fn headers(
@@ -1034,6 +1075,59 @@ impl Conn {
         Ok(uids.iter().filter_map(|uid| found.remove(uid)).collect())
     }
 
+    /// Метки Gmail (или только UID — в ящике без меток) по UID: без заголовков.
+    async fn labels(
+        &mut self,
+        mailbox: &str,
+        uid_validity: u32,
+        uids: &[u32],
+        options: &ImapOptions,
+    ) -> Result<Vec<MessageLabels>, Failure> {
+        match self.examine(mailbox, options).await? {
+            Examined::Open {
+                uid_validity: current,
+            } if current == uid_validity => {}
+            _ => return Ok(Vec::new()),
+        }
+        let items = if self.gmail() {
+            "(UID X-GM-LABELS X-GM-THRID)"
+        } else {
+            "(UID)"
+        };
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let mut sorted: Vec<u32> = wanted.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut found: HashMap<u32, MessageLabels> = HashMap::new();
+        for batch in sorted.chunks(options.fetch_batch.saturating_mul(10).max(1)) {
+            let set = wire::uid_set(batch);
+            self.exec(
+                "UID FETCH",
+                &[Arg::Raw(&set), Arg::Raw(items)],
+                options.max_response_bytes,
+                options,
+                |response| {
+                    let Response::Fetch(_, attrs) = response else {
+                        return;
+                    };
+                    let fetched = fetched(attrs);
+                    let Some(uid) = fetched.uid.filter(|uid| wanted.contains(uid)) else {
+                        return;
+                    };
+                    found.insert(
+                        uid,
+                        MessageLabels {
+                            uid,
+                            labels: fetched.labels,
+                            thread_id: fetched.thread_id,
+                        },
+                    );
+                },
+            )
+            .await?;
+        }
+        Ok(uids.iter().filter_map(|uid| found.remove(uid)).collect())
+    }
+
     async fn raw(
         &mut self,
         id: &MessageRef,
@@ -1086,6 +1180,173 @@ impl Conn {
         )
         .await?;
         Ok(message)
+    }
+}
+
+/// Аргументы `UID SEARCH`: условия поиска и отбор (через И).
+fn search_args<'a>(
+    search: &'a ServerSearch,
+    since: Option<&'a str>,
+    before: Option<&'a str>,
+    thread_id: Option<&'a str>,
+    filter: Option<&'a SearchExpr>,
+    sets: &'a [String],
+) -> Vec<Arg<'a>> {
+    let mut args: Vec<Arg<'a>> = Vec::new();
+    for (key, value) in [
+        ("FROM", &search.from),
+        ("TO", &search.to),
+        ("SUBJECT", &search.subject),
+        ("TEXT", &search.text),
+    ] {
+        if let Some(value) = value {
+            args.push(Arg::Raw(key));
+            args.push(Arg::Str(value));
+        }
+    }
+    if let Some(since) = since {
+        args.push(Arg::Raw("SINCE"));
+        args.push(Arg::Raw(since));
+    }
+    if let Some(before) = before {
+        args.push(Arg::Raw("BEFORE"));
+        args.push(Arg::Raw(before));
+    }
+    for (name, value) in &search.header {
+        args.push(Arg::Raw("HEADER"));
+        args.push(Arg::Str(name));
+        args.push(Arg::Str(value));
+    }
+    if let Some(thread_id) = thread_id {
+        args.push(Arg::Raw("X-GM-THRID"));
+        args.push(Arg::Raw(thread_id));
+    }
+    let mut next = 0;
+    match filter {
+        // Верхний уровень `SEARCH` — уже И: скобки не нужны.
+        Some(SearchExpr::And(items)) => items
+            .iter()
+            .for_each(|item| push_expr(&mut args, item, sets, &mut next)),
+        Some(expr) => push_expr(&mut args, expr, sets, &mut next),
+        None => {}
+    }
+    if args.is_empty() {
+        args.push(Arg::Raw("ALL"));
+    }
+    if args.iter().any(Arg::is_non_ascii) {
+        args.insert(0, Arg::Raw("CHARSET UTF-8"));
+    }
+    args
+}
+
+/// Выражение отбора в синтаксисе `SEARCH`: И — в скобках, ИЛИ — префиксная цепочка
+/// `OR a OR b c`. Выражение уже упрощено ([`SearchExpr::resolve`]): И и ИЛИ — не меньше
+/// чем из двух частей.
+///
+/// Наборы UID ([`SearchExpr::Uids`]) заранее записаны строками в `sets` ([`uid_sets`]) в том же
+/// порядке обхода; `next` — номер следующего.
+fn push_expr<'a>(
+    args: &mut Vec<Arg<'a>>,
+    expr: &'a SearchExpr,
+    sets: &'a [String],
+    next: &mut usize,
+) {
+    match expr {
+        SearchExpr::And(items) => {
+            args.push(Arg::Open);
+            if items.is_empty() {
+                args.push(Arg::Raw("ALL"));
+            }
+            items
+                .iter()
+                .for_each(|item| push_expr(args, item, sets, next));
+            args.push(Arg::Close);
+        }
+        SearchExpr::Or(items) => {
+            if items.is_empty() {
+                // Не бывает после `resolve`; «ни одного письма» без отдельного ключа.
+                args.extend([Arg::Raw("NOT"), Arg::Raw("ALL")]);
+            }
+            for (index, item) in items.iter().enumerate() {
+                if index + 1 < items.len() {
+                    args.push(Arg::Raw("OR"));
+                }
+                push_expr(args, item, sets, next);
+            }
+        }
+        SearchExpr::Not(inner) => {
+            args.push(Arg::Raw("NOT"));
+            push_expr(args, inner, sets, next);
+        }
+        SearchExpr::IfLabels(inner) => push_expr(args, inner, sets, next),
+        SearchExpr::From(value) => args.extend([Arg::Raw("FROM"), Arg::Str(value)]),
+        SearchExpr::To(value) => args.extend([Arg::Raw("TO"), Arg::Str(value)]),
+        SearchExpr::Cc(value) => args.extend([Arg::Raw("CC"), Arg::Str(value)]),
+        SearchExpr::Subject(value) => args.extend([Arg::Raw("SUBJECT"), Arg::Str(value)]),
+        SearchExpr::Header(name, value) => {
+            args.extend([Arg::Raw("HEADER"), Arg::Str(name), Arg::Str(value)]);
+        }
+        SearchExpr::Uids(_) => {
+            // `sets` построен обходом того же выражения, так что набор есть всегда; иначе —
+            // `ALL`, чтобы команда осталась правильной.
+            match sets.get(*next) {
+                Some(set) => args.extend([Arg::Raw("UID"), Arg::Raw(set)]),
+                None => args.push(Arg::Raw("ALL")),
+            }
+            *next += 1;
+        }
+    }
+}
+
+/// Наборы UID выражения строками (`1:3,7`) в порядке обхода [`push_expr`].
+fn uid_sets(expr: &SearchExpr, out: &mut Vec<String>) {
+    match expr {
+        SearchExpr::And(items) | SearchExpr::Or(items) => {
+            items.iter().for_each(|item| uid_sets(item, out));
+        }
+        SearchExpr::Not(inner) | SearchExpr::IfLabels(inner) => uid_sets(inner, out),
+        SearchExpr::Uids(uids) => out.push(wire::uid_set(uids)),
+        SearchExpr::From(_)
+        | SearchExpr::To(_)
+        | SearchExpr::Cc(_)
+        | SearchExpr::Subject(_)
+        | SearchExpr::Header(..) => {}
+    }
+}
+
+/// Ключи, которые сервер этого ящика может выполнить не как поиск подстроки, заменяются на
+/// «не знаю»: в положительной позиции — все письма, под `NOT` — ни одного. В строгом режиме
+/// (`strict`) остаются только точные адреса (`FROM a@example.com`); тема, домены
+/// (`FROM example.com` и поддомены) и произвольные заголовки (`HEADER Delivered-To`) отбор
+/// не сужают. Строгий режим — для Gmail (ищет словами своего разбора) и всех почтовых
+/// служб (Яндекс, iCloud, Exchange Online ищут по своему индексу: поддомен или заголовок
+/// там может не найтись). По RFC 3501 (подстрока) — только свой сервер.
+fn relax(expr: &SearchExpr, strict: bool, positive: bool) -> SearchExpr {
+    let unknown = || {
+        if positive {
+            SearchExpr::And(Vec::new())
+        } else {
+            SearchExpr::Or(Vec::new())
+        }
+    };
+    match expr {
+        SearchExpr::And(items) => {
+            SearchExpr::And(items.iter().map(|i| relax(i, strict, positive)).collect())
+        }
+        SearchExpr::Or(items) => {
+            SearchExpr::Or(items.iter().map(|i| relax(i, strict, positive)).collect())
+        }
+        SearchExpr::Not(inner) => SearchExpr::Not(Box::new(relax(inner, strict, !positive))),
+        SearchExpr::IfLabels(inner) => {
+            SearchExpr::IfLabels(Box::new(relax(inner, strict, positive)))
+        }
+        SearchExpr::From(value) | SearchExpr::To(value) | SearchExpr::Cc(value)
+            if strict && !value.contains('@') =>
+        {
+            unknown()
+        }
+        SearchExpr::Subject(_) | SearchExpr::Header(..) if strict => unknown(),
+        leaf => leaf.clone(),
     }
 }
 

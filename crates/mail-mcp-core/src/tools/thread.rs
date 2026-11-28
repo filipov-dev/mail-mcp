@@ -4,7 +4,8 @@
 //! Остальные серверы: письма папки исходного письма и папки отправленных, связанные с ним
 //! через `Message-ID`, `In-Reply-To` и `References` (поиск по заголовкам на сервере, затем
 //! [`group_threads`] по найденным разрешённым письмам). Скрытые письма в группировке не
-//! участвуют вовсе, поэтому по составу и порядку ответа о них ничего не узнать.
+//! участвуют вовсе, поэтому по составу и порядку ответа о них ничего не узнать. Поиски на
+//! сервере сужены отбором по правилам ([`crate::policy::prefilter`]).
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -16,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::message::{parse, text_limit};
-use super::{GET_THREAD, parse_args};
+use super::{GET_THREAD, parse_args, with_prefilter};
 use crate::access::Call;
 use crate::error::ToolError;
 use crate::policy::Decision;
@@ -47,7 +48,7 @@ pub(crate) async fn get_thread(inner: &Inner, args: JsonObject) -> Result<String
     let call = Call::start(inner, GET_THREAD).await?;
     let root = call.lookup(&args.id).await?;
 
-    let mut messages = match root.0.thread_id.clone() {
+    let (mut messages, unchecked) = match root.0.thread_id.clone() {
         Some(thread_id) => gmail_thread(&call, root, thread_id).await?,
         None => header_thread(&call, root).await?,
     };
@@ -66,7 +67,7 @@ pub(crate) async fn get_thread(inner: &Inner, args: JsonObject) -> Result<String
 
     let mut items = Vec::with_capacity(messages.len());
     for (headers, _) in &messages {
-        let mut object = summary(headers);
+        let mut object = summary(headers, &inner.config.message_ids);
         if include_text {
             // Письмо пропало с сервера между поиском и скачиванием — без текста.
             match call
@@ -91,6 +92,11 @@ pub(crate) async fn get_thread(inner: &Inner, args: JsonObject) -> Result<String
         result["note"] = json!(format!(
             "only the {MAX_THREAD_MESSAGES} newest messages of the thread are listed"
         ));
+    } else if unchecked {
+        result["note"] = json!(
+            "not all messages of the thread were checked within the limits of one call; the \
+             thread may be incomplete"
+        );
     }
     // Журнал — до фильтра и проверки размера (см. `get_message`).
     call.record(
@@ -103,7 +109,8 @@ pub(crate) async fn get_thread(inner: &Inner, args: JsonObject) -> Result<String
     inner.finish(result, jq.as_ref()).await
 }
 
-type Found = Vec<(MessageHeaders, Decision)>;
+/// Письма цепочки и признак, что о части писем решение не принято (предел проверок текста).
+type Found = (Vec<(MessageHeaders, Decision)>, bool);
 
 /// Цепочка Gmail.
 async fn gmail_thread(
@@ -119,18 +126,21 @@ async fn gmail_thread(
         gmail_thread_id: Some(thread_id),
         ..ServerSearch::default()
     };
-    let found = call.store.uids(&folder, &search).await?;
     let root_id = root.0.id.clone();
     let mut messages = vec![root];
-    for item in call
+    let Some(search) = with_prefilter(call, &folder, search) else {
+        return Ok((messages, false));
+    };
+    let found = call.store.uids(&folder, &search).await?;
+    let allowed = call
         .allowed_headers(&folder, found.uid_validity, &found.uids)
-        .await?
-    {
+        .await?;
+    for item in allowed.messages {
         if item.0.id != root_id {
             messages.push(item);
         }
     }
-    Ok(messages)
+    Ok((messages, allowed.unchecked_from.is_some()))
 }
 
 /// Цепочка по `Message-ID`, `In-Reply-To` и `References`.
@@ -177,11 +187,15 @@ async fn header_thread(
     }
 
     let mut messages = vec![root];
+    let mut unchecked = false;
     for folder in &folders {
         let mut uid_validity = None;
         let mut uids = BTreeSet::new();
         for search in &searches {
-            let found = call.store.uids(folder, search).await?;
+            let Some(search) = with_prefilter(call, folder, search.clone()) else {
+                break;
+            };
+            let found = call.store.uids(folder, &search).await?;
             // UIDVALIDITY сменился между запросами — берём только первый набор.
             if *uid_validity.get_or_insert(found.uid_validity) == found.uid_validity {
                 uids.extend(found.uids);
@@ -191,7 +205,9 @@ async fn header_thread(
             continue;
         };
         let uids: Vec<u32> = uids.into_iter().collect();
-        for item in call.allowed_headers(folder, uid_validity, &uids).await? {
+        let allowed = call.allowed_headers(folder, uid_validity, &uids).await?;
+        unchecked |= allowed.unchecked_from.is_some();
+        for item in allowed.messages {
             if !messages.iter().any(|(h, _)| h.id == item.0.id) {
                 messages.push(item);
             }
@@ -206,12 +222,13 @@ async fn header_thread(
         .unwrap_or_else(|| vec![0])
         .into_iter()
         .collect();
-    Ok(messages
+    let messages = messages
         .into_iter()
         .enumerate()
         .filter(|(index, _)| keep.contains(index))
         .map(|(_, item)| item)
-        .collect())
+        .collect();
+    Ok((messages, unchecked))
 }
 
 fn header_search(name: &str, value: &str) -> ServerSearch {

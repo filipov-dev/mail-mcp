@@ -2,12 +2,18 @@
 //!
 //! Порядок, на котором держится сокрытие писем:
 //! 1. политика читается заново на каждом вызове ([`crate::policy_store::PolicySource`]);
-//! 2. о письме решают только по заголовкам ([`MailStore::headers`]) и папке;
-//! 3. текст и вложения ([`MailStore::raw_message`]) запрашиваются только для разрешённых писем;
+//! 2. о письме сначала решают только по заголовкам ([`MailStore::headers`]) и папке;
+//! 3. текст и вложения ([`MailStore::raw_message`]) запрашиваются для выдачи только у
+//!    разрешённых писем. Исключение — правило с условием на текст письма: если письмо не
+//!    разрешено по заголовкам, а у такого правила выполнены все остальные условия, письмо
+//!    скачивается для проверки ([`Call::decide`]). Текст проверяется в памяти и сразу
+//!    отбрасывается: агенту, в журнал и в логи он не попадает, решение «скрыто» после
+//!    проверки ничем не отличается от решения по заголовкам;
 //! 4. скрытое письмо и несуществующее дают одну и ту же ошибку [`not_found`];
 //! 5. каждая выдача пишется в журнал до ответа; сбой журнала — ошибка без письма.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mail_api::message::{Folder, MessageHeaders, MessageRef};
@@ -15,8 +21,26 @@ use mail_api::store::MailStore;
 
 use crate::error::ToolError;
 use crate::journal::{JournalEntry, JournalMessage};
-use crate::policy::{Decision, Field, MessageContext, Mode, Policy, evaluate};
+use crate::policy::{
+    Decision, Field, MessageContext, MessageText, Mode, Policy, evaluate, evaluate_with_text,
+    needs_text,
+};
 use crate::server::Inner;
+
+/// Сколько писем за один вызов инструмента можно скачать для проверки текста правилом с
+/// условием на текст. Дальше решение о таких письмах не принимается: поиск
+/// останавливается с курсором, цепочка выдаётся без них.
+pub const MAX_TEXT_CHECKS: usize = 200;
+
+/// Сколько байт письма скачивается для проверки текста (`BODY.PEEK[]<0.N>`). Обрезанное
+/// письмо — неполное: «не содержит» на нём не выполняется, «содержит» — только по
+/// скачанной части. Так проверка текста не выбирает лимит трафика IMAP у почтовой службы.
+pub const TEXT_CHECK_BYTES: usize = 1024 * 1024;
+
+/// Сколько байт всего можно скачать для проверки текста за один вызов инструмента (по
+/// размеру писем, но не больше [`TEXT_CHECK_BYTES`] на письмо). Дальше — как после
+/// [`MAX_TEXT_CHECKS`]: решение о таких письмах не принимается.
+pub const TEXT_CHECK_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Ответ на скрытое и на несуществующее письмо: один и тот же текст.
 pub fn not_found() -> ToolError {
@@ -35,6 +59,20 @@ pub struct Call<'a> {
     pub folders: Vec<Folder>,
     /// Доверенные `authserv-id` того же ящика, что `store`.
     authserv_ids: Vec<String>,
+    /// Сколько писем уже скачано для проверки текста ([`MAX_TEXT_CHECKS`]).
+    text_checks: AtomicUsize,
+    /// Сколько байт уже скачано для проверки текста ([`TEXT_CHECK_BUDGET`]).
+    text_bytes: AtomicUsize,
+}
+
+/// Разрешённые письма из списка UID.
+#[derive(Debug, Default)]
+pub struct Allowed {
+    /// Разрешённые письма в порядке UID запроса.
+    pub messages: Vec<(MessageHeaders, Decision)>,
+    /// Номер (в списке UID запроса) первого письма, о котором решение не принято: кончился
+    /// предел [`MAX_TEXT_CHECKS`]. Это письмо и следующие не проверены.
+    pub unchecked_from: Option<usize>,
 }
 
 impl<'a> Call<'a> {
@@ -60,6 +98,8 @@ impl<'a> Call<'a> {
             store,
             folders,
             authserv_ids,
+            text_checks: AtomicUsize::new(0),
+            text_bytes: AtomicUsize::new(0),
         })
     }
 
@@ -78,24 +118,56 @@ impl<'a> Call<'a> {
         })
     }
 
-    fn delimiter(&self, folder: &str) -> Option<&str> {
+    /// Разделитель уровней для писем папки: её собственный, иначе первый известный.
+    pub(crate) fn delimiter(&self, folder: &str) -> Option<&str> {
         self.folder(folder)
             .and_then(|f| f.delimiter.as_deref())
             .or_else(|| self.folders.iter().find_map(|f| f.delimiter.as_deref()))
     }
 
-    /// Решение политики о письме.
-    pub fn decide(&self, headers: &MessageHeaders) -> Decision {
+    /// Решение политики о письме: сначала по заголовкам и папке; если письмо по ним не
+    /// разрешено, но правилу с условием на текст не хватает только текста
+    /// ([`needs_text`]), — по тексту письма. Текст скачивается не больше
+    /// [`TEXT_CHECK_BYTES`] (и `max_message_bytes`), проверяется в памяти и отбрасывается.
+    ///
+    /// `None` — решение не принято: кончился предел [`MAX_TEXT_CHECKS`] или
+    /// [`TEXT_CHECK_BUDGET`] за вызов. Письмо, пропавшее с сервера до проверки текста, —
+    /// скрытое.
+    pub async fn decide(&self, headers: &MessageHeaders) -> Result<Option<Decision>, ToolError> {
         let sender_verified =
             mail_api::authres::sender_verified(&headers.fields, &self.authserv_ids);
-        evaluate(
-            &self.policy,
-            &MessageContext {
-                headers,
-                delimiter: self.delimiter(&headers.id.folder),
-                sender_verified,
-            },
-        )
+        let context = MessageContext {
+            headers,
+            delimiter: self.delimiter(&headers.id.folder),
+            sender_verified,
+        };
+        let decision = evaluate(&self.policy, &context);
+        if decision.allowed || !needs_text(&self.policy, &context) {
+            return Ok(Some(decision));
+        }
+        if self.text_checks.fetch_add(1, Ordering::Relaxed) >= MAX_TEXT_CHECKS {
+            return Ok(None);
+        }
+        let limit = TEXT_CHECK_BYTES.min(self.inner.max_message_bytes());
+        // Размер письма известен из заголовков; неизвестен — считается по пределу.
+        let charge = headers
+            .size
+            .map_or(limit, |size| usize::try_from(size).unwrap_or(usize::MAX))
+            .min(limit);
+        let spent = self.text_bytes.fetch_add(charge, Ordering::Relaxed);
+        if spent.saturating_add(charge) > TEXT_CHECK_BUDGET {
+            return Ok(None);
+        }
+        let Some(raw) = self.store.raw_message(&headers.id, limit).await? else {
+            return Ok(Some(decision));
+        };
+        // Разбор — вне потока runtime; текст живёт только до конца проверки.
+        let text = tokio::task::spawn_blocking(move || {
+            MessageText::from_message(&raw.bytes, raw.truncated)
+        })
+        .await
+        .unwrap_or_default();
+        Ok(Some(evaluate_with_text(&self.policy, &context, &text)))
     }
 
     /// Может ли в папке быть разрешённое письмо (для `list_mailboxes`).
@@ -108,6 +180,15 @@ impl<'a> Call<'a> {
             return false;
         }
         if self.policy.mode == Mode::All {
+            return true;
+        }
+        // Ручные отметки привязаны к папкам писем.
+        if self
+            .policy
+            .marks
+            .iter()
+            .any(|mark| mark.may_be_in(&folder.name))
+        {
             return true;
         }
         let probe = MessageHeaders {
@@ -139,8 +220,15 @@ impl<'a> Call<'a> {
     }
 
     /// Разрешённое письмо по идентификатору; скрытое и несуществующее — [`not_found`].
+    /// Идентификатор без верной подписи ([`crate::message_id`]) отклоняется до обращения к
+    /// ящику: агент не может перебирать UID.
     pub async fn lookup(&self, id: &str) -> Result<(MessageHeaders, Decision), ToolError> {
-        let reference = MessageRef::decode(id.trim()).ok_or_else(not_found)?;
+        let reference = self
+            .inner
+            .config
+            .message_ids
+            .decode(id)
+            .ok_or_else(not_found)?;
         // Папки нет — то же, что письма нет: по ответу нельзя отличить скрытое письмо.
         let folder = self.folder(&reference.folder).ok_or_else(not_found)?;
         if !folder.selectable {
@@ -154,26 +242,39 @@ impl<'a> Call<'a> {
             .into_iter()
             .find(|h| h.id.uid == reference.uid)
             .ok_or_else(not_found)?;
-        let decision = self.decide(&headers);
-        if !decision.allowed {
-            return Err(not_found());
+        match self.decide(&headers).await? {
+            Some(decision) if decision.allowed => Ok((headers, decision)),
+            _ => Err(not_found()),
         }
-        Ok((headers, decision))
     }
 
     /// Разрешённые письма из `uids` папки (в порядке `uids`), заголовки — пачками.
+    /// Останавливается на первом письме, о котором решение не принято
+    /// ([`Allowed::unchecked_from`]).
     pub async fn allowed_headers(
         &self,
         folder: &str,
         uid_validity: u32,
         uids: &[u32],
-    ) -> Result<Vec<(MessageHeaders, Decision)>, ToolError> {
-        let mut allowed = Vec::new();
-        for chunk in uids.chunks(HEADER_BATCH) {
+    ) -> Result<Allowed, ToolError> {
+        let mut allowed = Allowed::default();
+        for (number, chunk) in uids.chunks(HEADER_BATCH).enumerate() {
             for headers in self.store.headers(folder, uid_validity, chunk).await? {
-                let decision = self.decide(&headers);
-                if decision.allowed {
-                    allowed.push((headers, decision));
+                match self.decide(&headers).await? {
+                    Some(decision) if decision.allowed => {
+                        allowed.messages.push((headers, decision));
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Номер письма в `uids`: сервер мог пропустить отсутствующие, поэтому
+                        // ищется по UID внутри пачки.
+                        let offset = chunk
+                            .iter()
+                            .position(|uid| *uid == headers.id.uid)
+                            .unwrap_or(0);
+                        allowed.unchecked_from = Some(number * HEADER_BATCH + offset);
+                        return Ok(allowed);
+                    }
                 }
             }
         }

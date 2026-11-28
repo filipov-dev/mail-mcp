@@ -1,14 +1,16 @@
 //! JSON писем для агента и даты.
 
 use mail_api::message::{Address, MessageHeaders};
+
+use crate::message_id::MessageIds;
 use mail_api::parse::ParsedMessage;
 use serde_json::{Map, Value, json};
 
-/// Краткое описание письма (поиск, цепочка): заголовки без текста.
-pub fn summary(headers: &MessageHeaders) -> Map<String, Value> {
+/// Краткое описание письма (поиск, цепочка): заголовки без текста; `id` подписан `ids`.
+pub fn summary(headers: &MessageHeaders, ids: &MessageIds) -> Map<String, Value> {
     let fields = &headers.fields;
     let mut object = Map::new();
-    object.insert("id".into(), json!(headers.id.encode()));
+    object.insert("id".into(), json!(ids.encode(&headers.id)));
     object.insert("folder".into(), json!(headers.id.folder));
     object.insert("date".into(), json!(fields.date.map(format_date)));
     object.insert("from".into(), addresses(&fields.from));
@@ -24,9 +26,14 @@ pub fn summary(headers: &MessageHeaders) -> Map<String, Value> {
 }
 
 /// Письмо целиком: заголовки, текст и список вложений.
-pub fn full(headers: &MessageHeaders, parsed: &ParsedMessage, truncated: bool) -> Value {
+pub fn full(
+    headers: &MessageHeaders,
+    ids: &MessageIds,
+    parsed: &ParsedMessage,
+    truncated: bool,
+) -> Value {
     let fields = &headers.fields;
-    let mut object = summary(headers);
+    let mut object = summary(headers, ids);
     object.insert("message_id".into(), json!(fields.message_id));
     if !fields.in_reply_to.is_empty() {
         object.insert("in_reply_to".into(), json!(fields.in_reply_to));

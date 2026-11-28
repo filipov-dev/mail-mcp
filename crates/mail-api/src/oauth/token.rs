@@ -136,9 +136,7 @@ impl TokenClient {
             ("redirect_uri", redirect_uri),
             ("client_id", &client.client_id),
         ];
-        if let Some(secret) = &client.client_secret {
-            form.push(("client_secret", secret));
-        }
+        self.add_client_fields(&mut form, client);
         let mut secrets = vec![code, code_verifier];
         secrets.extend(client.client_secret.as_deref().map(String::as_str));
         self.request(&form, Grant::AuthorizationCode, &secrets)
@@ -157,12 +155,27 @@ impl TokenClient {
             ("refresh_token", refresh_token),
             ("client_id", &client.client_id),
         ];
-        if let Some(secret) = &client.client_secret {
-            form.push(("client_secret", secret));
-        }
+        self.add_client_fields(&mut form, client);
         let mut secrets = vec![refresh_token];
         secrets.extend(client.client_secret.as_deref().map(String::as_str));
         self.request(&form, Grant::RefreshToken, &secrets).await
+    }
+
+    /// Секрет клиента (кроме публичных клиентов) и `scope`, если провайдер ждёт его и в
+    /// запросах токенов ([`OAuthSettings::scope_in_token_requests`]).
+    fn add_client_fields<'a>(
+        &'a self,
+        form: &mut Vec<(&'static str, &'a str)>,
+        client: &'a ClientCredentials,
+    ) {
+        if self.settings.scope_in_token_requests {
+            form.push(("scope", &self.settings.scope));
+        }
+        if let Some(secret) = &client.client_secret
+            && !self.settings.public_client
+        {
+            form.push(("client_secret", secret));
+        }
     }
 
     async fn request(

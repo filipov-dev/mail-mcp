@@ -12,6 +12,9 @@ pub enum Provider {
     Yandex,
     Gmail,
     Icloud,
+    /// Outlook.com и Microsoft 365 (Exchange Online): один сервер IMAP и вход через
+    /// Microsoft identity platform.
+    Outlook,
     /// Свой сервер: всё задаётся вручную.
     #[default]
     Custom,
@@ -24,13 +27,14 @@ impl Provider {
             Provider::Yandex => Some("imap.yandex.ru"),
             Provider::Gmail => Some("imap.gmail.com"),
             Provider::Icloud => Some("imap.mail.me.com"),
+            Provider::Outlook => Some("outlook.office365.com"),
             Provider::Custom => None,
         }
     }
 
     /// Поддерживает ли провайдер вход через OAuth (готовые настройки в [`crate::oauth`]).
     pub fn supports_oauth(self) -> bool {
-        matches!(self, Provider::Yandex | Provider::Gmail)
+        matches!(self, Provider::Yandex | Provider::Gmail | Provider::Outlook)
     }
 }
 
@@ -66,6 +70,12 @@ pub struct AccountConfig {
     /// он нужен, — в системном хранилище.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_id: Option<String>,
+    /// Арендатор Microsoft Entra для входа через OAuth у [`Provider::Outlook`]: `common`
+    /// (по умолчанию), `organizations`, `consumers`, идентификатор (GUID) или домен
+    /// организации. От него зависит, у какого каталога Microsoft просить токен, поэтому это
+    /// часть одобряемых настроек ящика. У других провайдеров не используется.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_tenant: Option<String>,
     /// Каким заголовкам `Authentication-Results` доверять (`authserv-id`, допускается
     /// шаблон `*.example.net`). Пусто — значения провайдера по умолчанию
     /// ([`crate::authres`]).

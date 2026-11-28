@@ -6,7 +6,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::matching::{AddressPattern, folder_key, phrase_words};
+use super::marks::{self, MarkProblem, MarkWarning};
+use super::matching::{AddressPattern, compile_regex, folder_key, phrase_words, regex_error_line};
 use super::{Condition, Field, Mode, Op, POLICY_FORMAT, Policy, Rule};
 
 /// Наибольшая длина одного значения условия, в символах.
@@ -27,6 +28,9 @@ pub struct PolicyProblem {
     /// Номер значения в условии.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<usize>,
+    /// Номер ручной отметки (для [`ProblemKind::Mark`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<usize>,
     pub kind: ProblemKind,
 }
 
@@ -46,8 +50,13 @@ pub enum ProblemKind {
     EmptyValues,
     /// Пустое значение.
     BlankValue,
-    /// Значение не годится для поля (не адрес и не домен; в теме нет ни одного слова).
+    /// Значение не годится для поля (не адрес и не домен; в теме или тексте нет ни одного
+    /// слова).
     InvalidValue,
+    /// Регулярное выражение не разбирается или слишком велико (подробно — [`regex_error`]).
+    InvalidRegex,
+    /// Регулярное выражение задано не для темы.
+    RegexNotSubject,
     /// Значение длиннее [`MAX_VALUE_CHARS`].
     ValueTooLong,
     /// `require_verified` задан не у отправителя.
@@ -56,6 +65,8 @@ pub enum ProblemKind {
     RequireVerifiedWithNotMatches,
     /// `include_subfolders` задан не у папки.
     IncludeSubfoldersNotFolder,
+    /// Ошибка ручной отметки.
+    Mark(MarkProblem),
 }
 
 impl fmt::Display for ProblemKind {
@@ -68,6 +79,8 @@ impl fmt::Display for ProblemKind {
             Self::EmptyValues => "the condition has no values and allows nothing",
             Self::BlankValue => "the value is empty",
             Self::InvalidValue => "the value is not valid for this field",
+            Self::InvalidRegex => "the regular expression is not valid",
+            Self::RegexNotSubject => "only a subject condition can use a regular expression",
             Self::ValueTooLong => "the value is too long",
             Self::RequireVerifiedNotSender => {
                 "only a sender condition can require a verified sender"
@@ -76,6 +89,7 @@ impl fmt::Display for ProblemKind {
                 "a verified sender has no effect on a \"does not match\" condition"
             }
             Self::IncludeSubfoldersNotFolder => "only a folder condition can include subfolders",
+            Self::Mark(problem) => problem.text(),
         })
     }
 }
@@ -95,6 +109,9 @@ impl fmt::Display for PolicyProblem {
             }
             f.write_str(": ")?;
         }
+        if let Some(mark) = self.mark {
+            write!(f, "mark {}: ", mark + 1)?;
+        }
         write!(f, "{}", self.kind)
     }
 }
@@ -104,8 +121,8 @@ impl fmt::Display for PolicyProblem {
 #[serde(rename_all = "snake_case")]
 pub enum RuleWarning {
     /// Правило опирается только на поля, которые задаёт отправитель письма (адрес
-    /// отправителя без подтверждения, получатели, тема): такое письмо может прислать кто
-    /// угодно. Надёжные условия — папка или подтверждённый отправитель.
+    /// отправителя без подтверждения, получатели, тема, текст): такое письмо может прислать
+    /// кто угодно. Надёжные условия — папка или подтверждённый отправитель.
     SenderControlledOnly,
 }
 
@@ -132,6 +149,12 @@ pub enum PolicyWarning {
         rule_id: String,
         warning: RuleWarning,
     },
+    /// Предупреждение о ручной отметке.
+    Mark {
+        mark: usize,
+        label: String,
+        warning: MarkWarning,
+    },
 }
 
 impl fmt::Display for PolicyWarning {
@@ -143,6 +166,11 @@ impl fmt::Display for PolicyWarning {
                 rule_id,
                 warning,
             } => write!(f, "rule {} ({rule_id}): {warning}", rule + 1),
+            Self::Mark {
+                mark,
+                label,
+                warning,
+            } => write!(f, "mark {} \"{label}\": {warning}", mark + 1),
         }
     }
 }
@@ -158,6 +186,7 @@ impl Policy {
                 rule_id: None,
                 condition: None,
                 value: None,
+                mark: None,
                 kind: ProblemKind::UnsupportedFormat,
             });
         }
@@ -168,6 +197,7 @@ impl Policy {
                 rule_id: Some(rule.id.clone()),
                 condition,
                 value,
+                mark: None,
                 kind,
             };
             if rule.id.trim().is_empty() {
@@ -182,6 +212,20 @@ impl Policy {
                 for (kind, value) in condition_problems(condition) {
                     problems.push(problem(Some(c), value, kind));
                 }
+            }
+        }
+        let mut mark_ids = HashSet::new();
+        for (index, mark) in self.marks.iter().enumerate() {
+            let duplicate = !mark.id.trim().is_empty() && !mark_ids.insert(mark.id.as_str());
+            for problem in marks::problems(mark, duplicate) {
+                problems.push(PolicyProblem {
+                    rule: None,
+                    rule_id: None,
+                    condition: None,
+                    value: None,
+                    mark: Some(index),
+                    kind: ProblemKind::Mark(problem),
+                });
             }
         }
         problems
@@ -203,6 +247,15 @@ impl Policy {
                 });
             }
         }
+        for (index, mark) in self.marks.iter().enumerate() {
+            for warning in mark.warnings() {
+                warnings.push(PolicyWarning::Mark {
+                    mark: index,
+                    label: mark.label.clone(),
+                    warning,
+                });
+            }
+        }
         warnings
     }
 }
@@ -220,7 +273,7 @@ impl Rule {
                 && match c.field {
                     Field::Folder => true,
                     Field::Sender => c.require_verified,
-                    Field::Recipient | Field::Subject => false,
+                    Field::Recipient | Field::Subject | Field::Text => false,
                 }
         });
         if anchored {
@@ -244,6 +297,10 @@ fn condition_problems(condition: &Condition) -> Vec<(ProblemKind, Option<usize>)
     if condition.include_subfolders && condition.field != Field::Folder {
         problems.push((ProblemKind::IncludeSubfoldersNotFolder, None));
     }
+    let regex_misplaced = condition.op.is_regex() && condition.field != Field::Subject;
+    if regex_misplaced {
+        problems.push((ProblemKind::RegexNotSubject, None));
+    }
     let all_blank = condition.values.iter().all(|v| v.trim().is_empty());
     if all_blank {
         problems.push((ProblemKind::EmptyValues, None));
@@ -257,6 +314,14 @@ fn condition_problems(condition: &Condition) -> Vec<(ProblemKind, Option<usize>)
             ProblemKind::BlankValue
         } else if value.chars().count() > MAX_VALUE_CHARS {
             ProblemKind::ValueTooLong
+        } else if regex_misplaced {
+            // Уже сказано: выражение у этого поля не действует.
+            continue;
+        } else if condition.op.is_regex() {
+            if compile_regex(value).is_ok() {
+                continue;
+            }
+            ProblemKind::InvalidRegex
         } else if !value_is_valid(condition.field, value) {
             ProblemKind::InvalidValue
         } else {
@@ -271,6 +336,13 @@ fn value_is_valid(field: Field, value: &str) -> bool {
     match field {
         Field::Sender | Field::Recipient => AddressPattern::parse(value).is_some(),
         Field::Folder => folder_key(value).is_some(),
-        Field::Subject => !phrase_words(value).is_empty(),
+        Field::Subject | Field::Text => !phrase_words(value).is_empty(),
     }
+}
+
+/// Почему регулярное выражение не годится для условия по теме (одной строкой, по-английски
+/// — для редактора правил); `None` — годится. Проверяются синтаксис и размер выражения
+/// (длина значения — [`ProblemKind::ValueTooLong`]).
+pub fn regex_error(value: &str) -> Option<String> {
+    compile_regex(value).err().map(|err| regex_error_line(&err))
 }

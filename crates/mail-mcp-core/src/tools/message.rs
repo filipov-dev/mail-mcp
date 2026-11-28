@@ -35,7 +35,10 @@ pub(crate) async fn get_message(inner: &Inner, args: JsonObject) -> Result<Strin
     call.record(vec![call.message_entry(&headers, &decision)])
         .await?;
     inner
-        .finish(full(&headers, &parsed, truncated), jq.as_ref())
+        .finish(
+            full(&headers, &inner.config.message_ids, &parsed, truncated),
+            jq.as_ref(),
+        )
         .await
 }
 

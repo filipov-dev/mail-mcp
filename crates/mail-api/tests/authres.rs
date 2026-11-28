@@ -28,6 +28,7 @@ fn account(provider: Provider, authserv_ids: &[&str]) -> AccountConfig {
         username: "user@example.net".into(),
         auth: AuthMethod::AppPassword,
         oauth_client_id: None,
+        oauth_tenant: None,
         authserv_ids: authserv_ids.iter().map(|id| id.to_string()).collect(),
     }
 }
@@ -304,4 +305,29 @@ fn without_positions_block_is_one_header() {
     f.authentication_results_received_above.clear();
     assert_eq!(trusted_results(&f, &icloud()).len(), 1);
     assert!(!sender_verified(&f, &icloud()));
+}
+
+#[test]
+fn outlook_has_no_default_authserv_id() {
+    // Exchange Online пишет `Authentication-Results` без `authserv-id`: по умолчанию ему не
+    // доверяем, и подпись отправителя не подтверждается.
+    let outlook = account(Provider::Outlook, &[]);
+    assert!(default_authserv_ids(Provider::Outlook).is_empty());
+    assert!(trusted_authserv_ids(&outlook).is_empty());
+    let f = fields(
+        "Authentication-Results: spf=pass (sender IP is 192.0.2.1)\n\
+         \x20smtp.mailfrom=bank.example; dkim=pass (signature was verified)\n\
+         \x20header.d=bank.example;dmarc=pass action=none\n\
+         \x20header.from=bank.example;compauth=pass reason=100\n\
+         From: noreply@bank.example",
+    );
+    assert!(!account_sender_verified(&f, &outlook));
+
+    // Свой шлюз перед ящиком со своим `authserv-id` задаётся в профиле.
+    let gateway = account(Provider::Outlook, &["mx.gateway.example.net"]);
+    let f = fields(
+        "Authentication-Results: mx.gateway.example.net; dkim=pass header.d=bank.example\n\
+         From: noreply@bank.example",
+    );
+    assert!(account_sender_verified(&f, &gateway));
 }

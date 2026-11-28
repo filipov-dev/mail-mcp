@@ -69,9 +69,12 @@ impl CallbackListener {
         self.port
     }
 
-    /// Redirect URI для провайдера.
+    /// Redirect URI на `127.0.0.1`. Провайдеру, который требует `localhost`
+    /// ([`super::RedirectHost::Localhost`]), адрес даёт `OAuthLogin::redirect_uri`: приёмник
+    /// тот же, браузер приходит на него с `Host: localhost:<порт>`, а заголовок `Host`
+    /// приёмник не сверяет.
     pub fn redirect_uri(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        super::RedirectHost::Loopback.redirect_uri(self.port)
     }
 
     /// Ждёт возврата браузера с кодом авторизации и проверяет `state`.

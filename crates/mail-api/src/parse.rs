@@ -77,9 +77,13 @@ pub fn parse_header_fields(raw_header: &[u8]) -> HeaderFields {
 /// Разбирает письмо целиком: поля заголовка, текст (не длиннее `max_text_chars` символов,
 /// не считая пометки об обрезке) и список вложений.
 pub fn parse_message(raw: &[u8], max_text_chars: usize) -> ParsedMessage {
-    let Some(message) = parser().parse(raw) else {
-        return ParsedMessage::default();
-    };
+    try_parse_message(raw, max_text_chars).unwrap_or_default()
+}
+
+/// Как [`parse_message`], но письмо, которое не разобралось, — `None`, а не пустое письмо:
+/// правилу по тексту нужно отличать пустой текст от непрочитанного.
+pub fn try_parse_message(raw: &[u8], max_text_chars: usize) -> Option<ParsedMessage> {
+    let message = parser().parse(raw)?;
     let root = message.root();
     let fields = header_fields(root.headers());
 
@@ -134,7 +138,7 @@ pub fn parse_message(raw: &[u8], max_text_chars: usize) -> ParsedMessage {
     }
     let (text, text_truncated) = text.finish();
 
-    ParsedMessage {
+    Some(ParsedMessage {
         fields,
         text,
         text_truncated,
@@ -144,7 +148,7 @@ pub fn parse_message(raw: &[u8], max_text_chars: usize) -> ParsedMessage {
             .enumerate()
             .map(|(index, part)| attachment_info(index, &part))
             .collect(),
-    }
+    })
 }
 
 /// Вложение номер `index` (как в [`ParsedMessage::attachments`]) с декодированным

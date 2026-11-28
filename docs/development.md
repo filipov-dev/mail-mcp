@@ -66,7 +66,7 @@ cargo clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnin
 cargo test --locked --target x86_64-pc-windows-msvc
 ```
 
-Те же шаги на раннере — `scripts/ci/windows-build.ps1` (без флагов — релизная сборка, `-Check` — clippy и тесты), проверка бинарника — `scripts/ci/windows-smoke.ps1 <exe>` (запуск, справка, MCP `initialize` и `tools/list`), упаковка и загрузка в релиз — `scripts/release/windows-package.ps1` и `scripts/release/windows-upload.ps1`. Скрипты PowerShell хранятся в UTF-8 с BOM: без BOM Windows PowerShell 5.1 читает их в кодировке ANSI.
+Те же шаги на раннере — `scripts/ci/windows-build.ps1` (без флагов — релизная сборка, `-Check` — тесты), проверка бинарника — `scripts/ci/windows-smoke.ps1 <exe>` (запуск, справка, MCP `initialize` и `tools/list`), упаковка и загрузка в релиз — `scripts/release/windows-package.ps1` и `scripts/release/windows-upload.ps1`. Скрипты PowerShell хранятся в UTF-8 с BOM: без BOM Windows PowerShell 5.1 читает их в кодировке ANSI.
 
 Ветки кода для Windows (`cfg(windows)`: Credential Manager, запуск `claude.cmd`, пути `\\?\`) компилируются только там. С macOS и Linux `cargo check --target x86_64-pc-windows-msvc` без Windows SDK не проходит: C-код `ring` требует заголовков Windows. Clippy можно прогнать для `x86_64-pc-windows-gnu`, взяв Zig как C-компилятор (обёртка убирает флаг `--target=…`, который cc передаёт в формате Rust):
 
@@ -82,4 +82,4 @@ CC_x86_64_pc_windows_gnu=/tmp/zcc AR_x86_64_pc_windows_gnu="zig ar" \
   cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 ```
 
-Тесты так не запускаются; их запускает `windows-build.ps1 -Check` на Windows.
+Тесты так не запускаются; их запускает `windows-build.ps1 -Check` на Windows. В CI clippy для Windows идёт именно так, на Linux-раннере: `scripts/ci/windows-clippy.sh` (ставит Zig и цель `x86_64-pc-windows-gnu`).

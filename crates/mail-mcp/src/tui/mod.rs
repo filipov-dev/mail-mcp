@@ -1,7 +1,8 @@
 //! TUI `mail-mcp ui`: единственное место, где меняются настройки mail-mcp.
 //!
 //! Экраны: профили (слева), справа вкладки Mailbox (ящик и учётные данные), Rules (режим и
-//! правила выдачи писем, предпросмотр по черновику правил), Journal (журнал выдачи), Clients (регистрации в MCP-клиентах).
+//! правила выдачи писем, предпросмотр по черновику правил, ручные отметки писем — [`marks`],
+//! экспорт и импорт правил — [`transfer`]), Journal (журнал выдачи), Clients (регистрации в MCP-клиентах).
 //!
 //! Устроен как TUI `mcp_kit::tui` (тот же вид и клавиши), но со своим циклом: адаптер
 //! mcp-kit знает только права профиля, ключ и инструменты, а здесь нужны ящик, политика и
@@ -16,8 +17,10 @@ mod backend;
 mod input;
 mod journal;
 mod mailbox;
+mod marks;
 mod preview;
 mod rules;
+mod transfer;
 mod view;
 
 use std::io::{self, IsTerminal};
@@ -190,15 +193,33 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
             }
             Err(err) => app.set_status(format!("not saved: {err}")),
         },
+        Command::SaveHeaderCache { profile, enabled } => {
+            match backend.save_header_cache(&profile, enabled) {
+                Ok(()) => {
+                    app.header_cache_saved(&profile, enabled);
+                    app.set_status(if enabled {
+                        "header cache on: servers started from now keep message headers on disk"
+                    } else {
+                        "header cache off and erased (restart running servers)"
+                    });
+                }
+                Err(err) => app.set_status(format!("not saved: {err}")),
+            }
+        }
+        Command::EraseHeaderCache(profile) => match backend.erase_header_cache(&profile) {
+            Ok(()) => app.set_status("header cache erased"),
+            Err(err) => app.set_status(format!("not erased: {err}")),
+        },
         Command::Preview {
             profile,
             account,
             folder,
+            policy,
         } => {
-            // Только заголовки, тексты не скачиваются; журнал выдачи не пишется: это экран
-            // владельца, агенту ничего не выдаётся.
+            // Заголовки, а тексты — только писем, которые нужны правилам с условием на текст;
+            // журнал выдачи не пишется: это экран владельца, агенту ничего не выдаётся.
             let result = backend
-                .preview(&profile, &account, &folder, preview::PREVIEW_LIMIT)
+                .preview(&profile, &account, &folder, preview::PREVIEW_LIMIT, &policy)
                 .await;
             app.set_status(match &result {
                 Ok(data) => format!(
@@ -209,6 +230,32 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
                 Err(err) => format!("preview failed: {err}"),
             });
             app.set_preview(&profile, &folder, result);
+        }
+        Command::MarkThread {
+            profile,
+            account,
+            message,
+        } => {
+            // Только заголовки; журнал выдачи не пишется: агенту ничего не выдаётся.
+            let result = backend.thread_messages(&profile, &account, &message).await;
+            app.set_status("");
+            marks::thread_loaded(app, &profile, &message, result);
+        }
+        Command::ExportRules {
+            path,
+            rules,
+            unsaved,
+        } => app.set_status(match transfer::export(&path, &rules) {
+            Ok(count) if unsaved => format!(
+                "{count} saved rule(s) exported to {} (unsaved changes are not exported)",
+                path.display()
+            ),
+            Ok(count) => format!("{count} rule(s) exported to {}", path.display()),
+            Err(err) => format!("not exported: {err}"),
+        }),
+        Command::ImportRules { profile, path } => {
+            let result = transfer::read(&path);
+            transfer::opened(app, &profile, path, result);
         }
         Command::SaveDirs { profile, dirs } => match backend.save_dirs(&profile, &dirs) {
             Ok((saved, prompted)) => {
@@ -256,13 +303,20 @@ async fn sign_in(
             return Ok(());
         }
     };
-    let Some(settings) = OAuthSettings::for_provider(account.provider) else {
-        app.set_status("OAuth sign-in is not available for this provider");
-        return Ok(());
+    let settings = match OAuthSettings::for_account(account) {
+        Ok(Some(settings)) => settings,
+        Ok(None) => {
+            app.set_status("OAuth sign-in is not available for this provider");
+            return Ok(());
+        }
+        Err(err) => {
+            app.set_status(format!("sign-in not started: {err}"));
+            return Ok(());
+        }
     };
     let client_id = account.oauth_client_id.as_deref().unwrap_or_default();
     // Яндекс сверяет Redirect URI вместе с портом: приёмник на постоянном порту
-    // (`mailbox::YANDEX_REDIRECT_PORT`); Gmail — на случайном.
+    // (`mailbox::YANDEX_REDIRECT_PORT`); Gmail и Microsoft — на случайном.
     let port = mailbox::oauth_redirect_port(account.provider);
     let login = match OAuthLogin::start_on_port(settings, client_id, port).await {
         Ok(login) => login.with_login_hint(&account.username),
@@ -359,6 +413,7 @@ mod tests {
     use std::cell::RefCell;
 
     use mail_api::credentials::SecretKind;
+    use mail_api::message::MessageHeaders;
     use mail_mcp_core::journal::{JournalEntry, JournalFilter};
     use mail_mcp_core::policy::Policy;
     use mcp_kit::registrations::Found;
@@ -378,6 +433,10 @@ mod tests {
         names: RefCell<Vec<String>>,
         calls: RefCell<Vec<String>>,
         refuse_policy: bool,
+        /// Письма предпросмотра (`None` — `preview::tests::data`).
+        preview: Option<PreviewData>,
+        /// Что сервер находит по цепочке.
+        thread: Vec<MessageHeaders>,
     }
 
     impl Fake {
@@ -449,6 +508,14 @@ mod tests {
             self.call(format!("retention {profile} {days}"));
             Ok(())
         }
+        fn save_header_cache(&self, profile: &str, enabled: bool) -> Result<(), String> {
+            self.call(format!("header_cache {profile} {enabled}"));
+            Ok(())
+        }
+        fn erase_header_cache(&self, profile: &str) -> Result<(), String> {
+            self.call(format!("erase_cache {profile}"));
+            Ok(())
+        }
         fn registrations(&self) -> Found {
             Found::default()
         }
@@ -469,9 +536,25 @@ mod tests {
             _: &AccountConfig,
             folder: &str,
             limit: usize,
+            policy: &Policy,
         ) -> Result<PreviewData, String> {
-            self.call(format!("preview {profile} {folder} {limit}"));
-            Ok(super::preview::tests::data())
+            self.call(format!(
+                "preview {profile} {folder} {limit} rules={}",
+                policy.rules.len()
+            ));
+            Ok(self
+                .preview
+                .clone()
+                .unwrap_or_else(super::preview::tests::data))
+        }
+        async fn thread_messages(
+            &self,
+            profile: &str,
+            _: &AccountConfig,
+            original: &MessageHeaders,
+        ) -> Result<Vec<MessageHeaders>, String> {
+            self.call(format!("thread {profile} {}", original.id.uid));
+            Ok(self.thread.clone())
         }
     }
 
@@ -574,7 +657,7 @@ mod tests {
             fake.calls
                 .borrow()
                 .iter()
-                .any(|c| c == "preview work INBOX 50")
+                .any(|c| c == "preview work INBOX 50 rules=0")
         );
         let allowed = |app: &App| -> Vec<bool> {
             app.preview_rows()
@@ -609,11 +692,14 @@ mod tests {
         for c in "Archive".chars() {
             app.handle_key(event::KeyEvent::from(KeyCode::Char(c)));
         }
-        let Command::Preview { folder, .. } = app.handle_key(event::KeyEvent::from(KeyCode::Enter))
+        let Command::Preview { folder, policy, .. } =
+            app.handle_key(event::KeyEvent::from(KeyCode::Enter))
         else {
             panic!("{}", app.status);
         };
         assert_eq!(folder, "Archive");
+        // Загрузка получает черновик: по нему решается, чьи тексты нужны правилам.
+        assert_eq!(policy.rules.len(), 1);
     }
 
     #[tokio::test]
@@ -646,5 +732,229 @@ mod tests {
         execute(&fake, &mut app, command).await;
         assert_eq!(app.status, "directories saved and approved");
         assert!(!app.is_dirty());
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> Command {
+        app.handle_key(event::KeyEvent::from(code))
+    }
+
+    fn type_text(app: &mut App, text: &str) -> Command {
+        app.handle_key(event::KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        ));
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+        press(app, KeyCode::Enter)
+    }
+
+    fn preview_of(messages: &[&MessageHeaders]) -> PreviewData {
+        PreviewData {
+            folder: "INBOX".into(),
+            delimiter: Some("/".into()),
+            messages: messages
+                .iter()
+                .map(|headers| super::preview::PreviewMessage {
+                    headers: (*headers).clone(),
+                    sender_verified: false,
+                    text: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn visible(app: &App) -> Vec<bool> {
+        app.preview_rows()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.decision.allowed)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn marks_are_made_in_the_preview_and_saved_with_the_rules() {
+        use super::marks::tests::mail;
+        use mail_mcp_core::policy::MarkKind;
+
+        let plan = mail("INBOX", 1, "a@example.com", "Plan", &[]);
+        let reply = mail("INBOX", 2, "b@example.com", "Re: Plan", &["a@example.com"]);
+        let other = mail("INBOX", 3, "c@example.com", "Other", &[]);
+        let sent = mail("Sent", 4, "s@example.com", "Re: Plan", &["a@example.com"]);
+        let fake = Fake {
+            names: RefCell::new(vec!["work".into()]),
+            preview: Some(preview_of(&[&reply, &plan, &other])),
+            thread: vec![plan.clone(), sent, other],
+            ..Fake::default()
+        };
+        let mut app = App::new();
+        reload(&fake, &mut app, None).await;
+        app.tab = Tab::Rules;
+        app.focus = Focus::Details;
+        let command = press(&mut app, KeyCode::Char('v'));
+        execute(&fake, &mut app, command).await;
+        assert_eq!(visible(&app), [false, false, false]);
+
+        // Письмо: подтверждение, затем снова предпросмотр — письмо видно по отметке.
+        assert_eq!(press(&mut app, KeyCode::Char('m')), Command::None);
+        let Some(Prompt::Confirm { lines, .. }) = &app.prompt else {
+            panic!("{:?}", app.prompt);
+        };
+        assert!(lines.iter().any(|l| l.contains("UIDVALIDITY")), "{lines:?}");
+        press(&mut app, KeyCode::Char('y'));
+        assert!(matches!(app.prompt, Some(Prompt::Preview)));
+        assert_eq!(visible(&app), [true, false, false]);
+        let rows = app.preview_rows().unwrap().unwrap();
+        assert_eq!(rows[0].reason(), "marked: Re: Plan");
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.status.contains("already marked"), "{}", app.status);
+        // Снятие — без подтверждения.
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(visible(&app), [false, false, false]);
+        assert!(!app.is_dirty());
+
+        // Цепочка: письма ищутся на сервере, владелец видит список.
+        press(&mut app, KeyCode::Down);
+        let command = press(&mut app, KeyCode::Char('t'));
+        assert!(matches!(command, Command::MarkThread { .. }), "{command:?}");
+        execute(&fake, &mut app, command).await;
+        let Some(Prompt::Confirm { lines, .. }) = &app.prompt else {
+            panic!("{:?} {}", app.prompt, app.status);
+        };
+        assert!(
+            lines[0].contains("2 message(s) in INBOX, Sent"),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("Other")), "{lines:?}");
+        // Отказ — назад в предпросмотр, без отметки.
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.prompt, Some(Prompt::Preview)));
+        assert!(!app.is_dirty());
+        let command = press(&mut app, KeyCode::Char('t'));
+        execute(&fake, &mut app, command).await;
+        press(&mut app, KeyCode::Char('y'));
+        // Ответ из INBOX в цепочку не попал: на сервере его не нашли.
+        assert_eq!(visible(&app), [false, true, false]);
+        press(&mut app, KeyCode::Esc);
+
+        let Command::SavePolicy { policy, .. } = press(&mut app, KeyCode::Char('s')) else {
+            panic!("{}", app.status);
+        };
+        assert_eq!(policy.marks.len(), 1);
+        assert_eq!(policy.marks[0].kind, MarkKind::Thread);
+        assert_eq!(
+            policy.marks[0].thread_root.as_deref(),
+            Some("a@example.com")
+        );
+        execute(
+            &fake,
+            &mut app,
+            Command::SavePolicy {
+                profile: "work".into(),
+                policy,
+            },
+        )
+        .await;
+        assert!(!app.is_dirty());
+        assert!(app.status.contains("rules saved"), "{}", app.status);
+
+        // Список отметок: новые ответы — после предупреждения, удаление — сразу.
+        press(&mut app, KeyCode::Char('M'));
+        assert!(matches!(app.prompt, Some(Prompt::Marks { selected: 0 })));
+        press(&mut app, KeyCode::Char('r'));
+        let Some(Prompt::Confirm { lines, .. }) = &app.prompt else {
+            panic!("{:?}", app.prompt);
+        };
+        assert!(lines.iter().any(|l| l.contains("Anyone can")), "{lines:?}");
+        press(&mut app, KeyCode::Char('y'));
+        assert!(matches!(app.prompt, Some(Prompt::Marks { .. })));
+        let draft = &app.detail.as_ref().unwrap().policy.draft;
+        assert!(draft.marks[0].follow_replies);
+        assert!(!draft.warnings().is_empty());
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.detail.as_ref().unwrap().policy.draft.marks.is_empty());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.prompt.is_none());
+        assert!(app.is_dirty());
+    }
+
+    #[tokio::test]
+    async fn rules_move_between_profiles_through_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let path_text = path.to_string_lossy().into_owned();
+        let fake = Fake {
+            names: RefCell::new(vec!["home".into(), "work".into()]),
+            ..Fake::default()
+        };
+        let mut app = App::new();
+        reload(&fake, &mut app, None).await;
+        app.tab = Tab::Rules;
+        app.focus = Focus::Details;
+        // Экспорт — только сохранённых правил.
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.status.contains("no saved rules"), "{}", app.status);
+        let mut saved = Policy::default();
+        saved.rules.push(super::preview::tests::verified_rule());
+        saved.mode = mail_mcp_core::policy::Mode::All;
+        app.detail.as_mut().unwrap().policy = super::rules::PolicyEditor::new(saved, None);
+        press(&mut app, KeyCode::Char('e'));
+        let command = type_text(&mut app, &path_text);
+        assert!(
+            matches!(command, Command::ExportRules { .. }),
+            "{command:?}"
+        );
+        execute(&fake, &mut app, command.clone()).await;
+        assert!(
+            app.status.starts_with("1 rule(s) exported"),
+            "{}",
+            app.status
+        );
+        // Существующий файл не перезаписывается.
+        execute(&fake, &mut app, command).await;
+        assert!(app.status.contains("already exists"), "{}", app.status);
+
+        // Другой профиль: импорт с разницей, затем обычное сохранение.
+        app.focus = Focus::Profiles;
+        let command = press(&mut app, KeyCode::Down);
+        execute(&fake, &mut app, command).await;
+        assert_eq!(app.current_name(), Some("work"));
+        app.tab = Tab::Rules;
+        app.focus = Focus::Details;
+        press(&mut app, KeyCode::Char('i'));
+        let command = type_text(&mut app, &path_text);
+        execute(&fake, &mut app, command).await;
+        assert!(
+            matches!(app.prompt, Some(Prompt::Import(_))),
+            "{}",
+            app.status
+        );
+        // Отмена ничего не меняет.
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.is_dirty());
+        press(&mut app, KeyCode::Char('i'));
+        let command = type_text(&mut app, &path_text);
+        execute(&fake, &mut app, command).await;
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Command::None);
+        assert!(app.prompt.is_none());
+        let draft = &app.detail.as_ref().unwrap().policy.draft;
+        assert_eq!(draft.rules, [super::preview::tests::verified_rule()]);
+        // «Можно всё» из исходного профиля не переносится.
+        assert_eq!(draft.mode, mail_mcp_core::policy::Mode::Rules);
+        let Command::SavePolicy { profile, policy } = press(&mut app, KeyCode::Char('s')) else {
+            panic!("{}", app.status);
+        };
+        assert_eq!(profile, "work");
+        assert_eq!(policy.rules.len(), 1);
+        // Файл не из mail-mcp — понятная ошибка.
+        let broken = dir.path().join("broken.json");
+        std::fs::write(&broken, r#"{"format":1,"mode":"all","rules":[]}"#).unwrap();
+        press(&mut app, KeyCode::Char('i'));
+        let command = type_text(&mut app, &broken.to_string_lossy());
+        execute(&fake, &mut app, command).await;
+        assert!(app.prompt.is_none());
+        assert!(app.status.contains("not imported"), "{}", app.status);
     }
 }

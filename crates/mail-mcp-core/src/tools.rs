@@ -9,8 +9,12 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use mail_api::store::ServerSearch;
+
+use crate::access::Call;
 use crate::error::ToolError;
 use crate::jq::{JqFilter, jq_property, take_jq};
+use crate::policy::prefilter::{Prefilter, prefilter};
 
 mod attachment;
 mod mailboxes;
@@ -197,6 +201,28 @@ pub(crate) fn check_text(name: &str, value: Option<String>) -> Result<Option<Str
 }
 
 const MAX_TEXT_ARG_CHARS: usize = 500;
+
+/// Условия поиска вместе с предварительным отбором по правилам политики для папки
+/// (`crate::policy::prefilter`). `None` — по правилам в этой папке кандидатов нет: сервер
+/// спрашивать не нужно. Отбор только сужает кандидатов; решение о каждом письме остаётся
+/// за [`Call::decide`].
+pub(crate) fn with_prefilter(
+    call: &Call<'_>,
+    folder: &str,
+    mut search: ServerSearch,
+) -> Option<ServerSearch> {
+    match prefilter(&call.policy, folder, call.delimiter(folder)) {
+        Prefilter::Unrestricted => {}
+        Prefilter::Nothing => return None,
+        Prefilter::Search(expr) => {
+            search.filter = Some(match search.filter.take() {
+                Some(existing) => mail_api::store::SearchExpr::And(vec![existing, expr]),
+                None => expr,
+            });
+        }
+    }
+    Some(search)
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,13 +1,18 @@
 //! Сравнение значений условий с полями письма: адреса и домены, папки и метки Gmail, слова
-//! темы.
+//! темы и текста, регулярные выражения для темы.
 //!
 //! Значения условия разбираются в [`Compiled`] один раз; одни и те же разобранные значения
 //! используют и решение о письме, и проверка расширения политики, поэтому «совпадает» в
 //! обоих местах значит одно и то же.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+use regex::{Regex, RegexBuilder};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::check::MAX_VALUE_CHARS;
 use super::{Condition, Field};
 
 /// Значение условия по адресу (отправитель, получатель).
@@ -239,6 +244,91 @@ pub(super) fn contains_phrase(words: &[String], phrase: &[String]) -> bool {
     !phrase.is_empty() && words.windows(phrase.len()).any(|window| window == phrase)
 }
 
+/// Наибольший размер скомпилированного регулярного выражения, в байтах
+/// (`RegexBuilder::size_limit`): выражение вроде `\w{300}` с юникодными классами
+/// разрастается в мегабайты, такое отклоняется при проверке политики.
+pub(super) const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// Наибольший размер кэша ленивого ДКА одного выражения, в байтах
+/// (`RegexBuilder::dfa_size_limit`).
+const REGEX_DFA_SIZE_LIMIT: usize = 2 << 20;
+
+/// Сколько скомпилированных выражений держит кэш процесса.
+const REGEX_CACHE_ENTRIES: usize = 256;
+
+/// Компиляция регулярного выражения для темы: крейт `regex` (время проверки линейно от
+/// длины темы, катастрофического отката нет), без учёта регистра по умолчанию (`(?-i)`
+/// включает учёт), с ограничением размера. Значение не обрезается: пробелы по краям —
+/// часть выражения.
+pub(super) fn compile_regex(value: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(value)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+        .build()
+}
+
+/// Скомпилированное выражение из кэша процесса (`None` — выражение не годится): решение
+/// компилирует значения условия для каждого письма, а компиляция выражения с юникодными
+/// классами заметно дороже проверки.
+fn cached_regex(value: &str) -> Option<Regex> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(found) = lock(cache).get(value) {
+        return found.clone();
+    }
+    // Компиляция — без блокировки: другие решения не ждут её.
+    let compiled = compile_regex(value).ok();
+    let mut map = lock(cache);
+    if map.len() >= REGEX_CACHE_ENTRIES {
+        map.clear();
+    }
+    map.insert(value.to_owned(), compiled.clone());
+    compiled
+}
+
+/// Ошибка выражения одной строкой (текст `regex` многострочный, с указателем на место).
+pub(super) fn regex_error_line(error: &regex::Error) -> String {
+    match error {
+        regex::Error::CompiledTooBig(_) => "the regular expression is too large".to_owned(),
+        _ => {
+            let text = error.to_string();
+            let line = text
+                .lines()
+                .map(str::trim)
+                .find_map(|line| line.strip_prefix("error:"))
+                .map(str::trim)
+                .unwrap_or_else(|| text.lines().next().unwrap_or("").trim());
+            format!("invalid regular expression: {line}")
+        }
+    }
+}
+
+/// Регулярное выражение условия вместе с исходной строкой: проверка расширения политики
+/// сравнивает выражения как строки.
+#[derive(Debug, Clone)]
+pub(super) struct RegexValue {
+    pub(super) source: String,
+    regex: Regex,
+}
+
+impl RegexValue {
+    pub(super) fn is_match(&self, text: &str) -> bool {
+        self.regex.is_match(text)
+    }
+}
+
+impl PartialEq for RegexValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for RegexValue {}
+
 /// Разобранные значения условия. Пустой список — условие не выполняется никогда (в том
 /// числе с [`super::Op::NotMatches`]): незаполненное условие ничего не разрешает.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,22 +336,45 @@ pub(super) enum Compiled {
     Address(Vec<AddressPattern>),
     Folder(Vec<String>),
     Subject(Vec<Vec<String>>),
+    /// Фразы для текста письма (как у темы).
+    Text(Vec<Vec<String>>),
+    /// Регулярные выражения для темы. Не годятся (и всегда пусты) у других полей: такое
+    /// условие не выполняется никогда.
+    Regex(Vec<RegexValue>),
 }
 
 impl Compiled {
     pub(super) fn new(condition: &Condition) -> Self {
         let values = condition.values.iter();
+        let phrases = |values: std::slice::Iter<'_, String>| {
+            values
+                .map(|v| phrase_words(v))
+                .filter(|words| !words.is_empty())
+                .collect()
+        };
+        if condition.op.is_regex() {
+            if condition.field != Field::Subject {
+                return Self::Regex(Vec::new());
+            }
+            return Self::Regex(
+                values
+                    .filter(|v| !v.trim().is_empty() && v.chars().count() <= MAX_VALUE_CHARS)
+                    .filter_map(|v| {
+                        cached_regex(v).map(|regex| RegexValue {
+                            source: v.clone(),
+                            regex,
+                        })
+                    })
+                    .collect(),
+            );
+        }
         match condition.field {
             Field::Sender | Field::Recipient => {
                 Self::Address(values.filter_map(|v| AddressPattern::parse(v)).collect())
             }
             Field::Folder => Self::Folder(values.filter_map(|v| folder_key(v)).collect()),
-            Field::Subject => Self::Subject(
-                values
-                    .map(|v| phrase_words(v))
-                    .filter(|words| !words.is_empty())
-                    .collect(),
-            ),
+            Field::Subject => Self::Subject(phrases(values)),
+            Field::Text => Self::Text(phrases(values)),
         }
     }
 
@@ -269,7 +382,8 @@ impl Compiled {
         match self {
             Self::Address(v) => v.is_empty(),
             Self::Folder(v) => v.is_empty(),
-            Self::Subject(v) => v.is_empty(),
+            Self::Subject(v) | Self::Text(v) => v.is_empty(),
+            Self::Regex(v) => v.is_empty(),
         }
     }
 }
@@ -339,6 +453,33 @@ mod tests {
         assert_eq!(s("Rest: тема"), "rest: тема");
         assert_eq!(s("Re[x]: тема"), "re[x]: тема");
         assert_eq!(s("Отвертка: тема"), "отвертка: тема");
+    }
+
+    #[test]
+    fn regexes() {
+        let re = |v: &str| compile_regex(v).map(|r| r.is_match("Re: Invoice №42"));
+        assert_eq!(re(r"invoice\s+№\d+").ok(), Some(true));
+        assert_eq!(re(r"^invoice").ok(), Some(false));
+        assert_eq!(re(r"^(re:\s*)?invoice").ok(), Some(true));
+        assert_eq!(re(r"(?-i)invoice").ok(), Some(false));
+        assert_eq!(re(r"ИНВОЙС|invoice").ok(), Some(true));
+        let too_big = compile_regex(r"\w{300}\w{300}").unwrap_err();
+        assert_eq!(
+            regex_error_line(&too_big),
+            "the regular expression is too large"
+        );
+        let bad = compile_regex("(unclosed").unwrap_err();
+        assert_eq!(
+            regex_error_line(&bad),
+            "invalid regular expression: unclosed group"
+        );
+        // Без учёта регистра — и для кириллицы.
+        assert!(compile_regex("счёт").unwrap().is_match("СЧЁТ №1"));
+        assert_eq!(
+            cached_regex("a+").map(|r| r.as_str().to_owned()).as_deref(),
+            Some("a+")
+        );
+        assert!(cached_regex("(").is_none());
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Учётные данные профиля в системном хранилище: пароль приложения, refresh-токен и секрет
-//! OAuth-клиента. Сервис хранилища — `dev.filipov.mail-mcp`.
+//! OAuth-клиента, а также ключи шифрования кэша заголовков и подписи идентификаторов писем.
+//! Сервис хранилища —
+//! `dev.filipov.mail-mcp`.
 //!
 //! Значения не читаются из переменных окружения и не передаются в аргументах; команды,
 //! которая их печатает, нет. Записывает их только TUI.
@@ -25,11 +27,25 @@ pub enum SecretKind {
     AppPassword,
     OAuthRefreshToken,
     OAuthClientSecret,
+    /// Ключ шифрования локального кэша заголовков писем (32 байта в base64). Не учётные
+    /// данные ящика: TUI показывает только наличие [`SecretKind::LOGIN`].
+    HeaderCacheKey,
+    /// Ключ подписи идентификаторов писем, которые видит агент (32 байта в base64).
+    MessageIdKey,
 }
 
 impl SecretKind {
     /// Все виды секретов профиля: удаление профиля удаляет каждый.
-    pub const ALL: [SecretKind; 3] = [
+    pub const ALL: [SecretKind; 5] = [
+        SecretKind::AppPassword,
+        SecretKind::OAuthRefreshToken,
+        SecretKind::OAuthClientSecret,
+        SecretKind::HeaderCacheKey,
+        SecretKind::MessageIdKey,
+    ];
+
+    /// Учётные данные для входа в ящик.
+    pub const LOGIN: [SecretKind; 3] = [
         SecretKind::AppPassword,
         SecretKind::OAuthRefreshToken,
         SecretKind::OAuthClientSecret,
@@ -41,6 +57,8 @@ impl SecretKind {
             SecretKind::AppPassword => "app-password",
             SecretKind::OAuthRefreshToken => "oauth-refresh-token",
             SecretKind::OAuthClientSecret => "oauth-client-secret",
+            SecretKind::HeaderCacheKey => "header-cache-key",
+            SecretKind::MessageIdKey => "message-id-key",
         }
     }
 
@@ -50,6 +68,8 @@ impl SecretKind {
             SecretKind::AppPassword => "app password",
             SecretKind::OAuthRefreshToken => "OAuth refresh token",
             SecretKind::OAuthClientSecret => "OAuth client secret",
+            SecretKind::HeaderCacheKey => "header cache key",
+            SecretKind::MessageIdKey => "message id key",
         }
     }
 }

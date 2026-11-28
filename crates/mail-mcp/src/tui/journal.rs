@@ -100,6 +100,7 @@ fn reason_text(reason: &Reason) -> String {
     match reason {
         Reason::AllMode => "allow all".into(),
         Reason::Rule { name, .. } => format!("rule: {name}"),
+        Reason::Mark { label, .. } => format!("marked: {label}"),
         Reason::NoRule => "no rule".into(),
     }
 }

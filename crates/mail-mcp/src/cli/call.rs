@@ -127,6 +127,7 @@ mod tests {
                 warning: None,
             }),
             account: Arc::new(|_: &str| Ok(None)),
+            header_cache: Arc::new(|_: &str| Ok(false)),
             imap: ImapOptions::default(),
             jq: mail_mcp_core::jq::JqRunner::in_process(),
         };

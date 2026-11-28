@@ -51,7 +51,7 @@ impl std::fmt::Debug for OAuthLogin {
         f.debug_struct("OAuthLogin")
             .field("provider", &self.tokens.settings().provider)
             .field("client_id", &self.client_id)
-            .field("redirect_uri", &self.listener.redirect_uri())
+            .field("redirect_uri", &self.redirect_uri())
             .finish_non_exhaustive()
     }
 }
@@ -91,10 +91,14 @@ impl OAuthLogin {
         self
     }
 
-    /// Redirect URI приёмника (его же нужно указать в настройках OAuth-клиента, если
-    /// провайдер требует).
+    /// Redirect URI приёмника в том виде, в каком его ждёт провайдер (его же нужно указать
+    /// в настройках OAuth-клиента, если провайдер требует): `127.0.0.1` или `localhost`
+    /// ([`super::RedirectHost`]) и порт приёмника.
     pub fn redirect_uri(&self) -> String {
-        self.listener.redirect_uri()
+        self.tokens
+            .settings()
+            .redirect_host
+            .redirect_uri(self.listener.port())
     }
 
     /// Адрес авторизации для браузера.

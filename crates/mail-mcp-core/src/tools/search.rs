@@ -5,16 +5,23 @@
 //! - общих чисел нет;
 //! - `next_cursor` выдаётся, только если найдено ещё хотя бы одно разрешённое письмо (поиск
 //!   смотрит на одно письмо дальше страницы), а не просто остались непросмотренные;
-//! - исключение — предел просмотра [`MAX_SCAN`] за вызов: тогда курсор выдаётся с пометкой,
-//!   что поиск остановился (иначе один вызов мог бы перебирать весь ящик);
-//! - курсор зашифрован и подписан ([`crate::cursor`]): UID внутри не прочитать и не подменить.
+//! - исключение — пределы за вызов: просмотра [`MAX_SCAN`] и проверок текста
+//!   ([`crate::access::MAX_TEXT_CHECKS`], [`crate::access::TEXT_CHECK_BUDGET`]). Тогда курсор
+//!   выдаётся с пометкой [`STOPPED`], что поиск остановился (иначе один вызов мог бы
+//!   перебирать или скачивать весь ящик). Пометка раскрывает, что непроверенные письма
+//!   есть, но не какой предел сработал: текст для всех пределов один;
+//! - курсор зашифрован и подписан ([`crate::cursor`]): UID внутри не прочитать и не подменить;
+//! - кандидаты заранее сужены по правилам ([`crate::policy::prefilter`]): сервер возвращает
+//!   только письма, которые могут подойти под правила, поэтому заголовки скачиваются не для
+//!   всей папки. Отбор зависит только от политики и папки, а не от писем, и только сужает
+//!   кандидатов: ответ тот же, что при полном переборе, а пределы достигаются реже.
 
-use mail_api::store::ServerSearch;
+use mail_api::store::{FolderUids, ServerSearch};
 use rmcp::model::JsonObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{SEARCH_MESSAGES, check_text, parse_args};
+use super::{SEARCH_MESSAGES, check_text, parse_args, with_prefilter};
 use crate::access::{Call, HEADER_BATCH};
 use crate::cursor::Cursor;
 use crate::error::ToolError;
@@ -26,6 +33,10 @@ pub const MAX_LIMIT: usize = 100;
 
 /// Сколько писем-кандидатов проверяется за один вызов.
 pub const MAX_SCAN: usize = 2000;
+
+/// Пометка о пределе за вызов: одна для всех пределов.
+pub const STOPPED: &str = "the search stopped before all messages were checked; pass \
+     `next_cursor` as `cursor` to continue, or narrow the criteria";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,7 +137,15 @@ pub(crate) async fn search_messages(inner: &Inner, args: JsonObject) -> Result<S
         before: before.map(|(_, secs)| secs),
         ..ServerSearch::default()
     };
-    let found = call.store.uids(&folder, &search).await?;
+    // Кандидаты — только письма, которые могут подойти под правила (отбор на сервере);
+    // без действующих в папке правил сервер не спрашивается вовсе.
+    let found = match with_prefilter(&call, &folder, search) {
+        Some(search) => call.store.uids(&folder, &search).await?,
+        None => FolderUids {
+            uid_validity: cursor.as_ref().map_or(0, |c| c.uid_validity),
+            uids: Vec::new(),
+        },
+    };
     if let Some(cursor) = &cursor
         && cursor.uid_validity != found.uid_validity
     {
@@ -145,20 +164,25 @@ pub(crate) async fn search_messages(inner: &Inner, args: JsonObject) -> Result<S
 
     let mut allowed = Vec::new();
     let mut scanned = 0usize;
-    let mut stopped_at_scan_limit = false;
+    let mut stopped = None;
     for chunk in candidates.chunks(HEADER_BATCH) {
         if allowed.len() > limit {
             break;
         }
         if scanned >= MAX_SCAN {
-            stopped_at_scan_limit = true;
+            stopped = Some(STOPPED);
             break;
         }
         let batch = call
             .allowed_headers(&folder, found.uid_validity, chunk)
             .await?;
+        allowed.extend(batch.messages);
+        if let Some(unchecked) = batch.unchecked_from {
+            scanned += unchecked;
+            stopped = Some(STOPPED);
+            break;
+        }
         scanned += chunk.len();
-        allowed.extend(batch);
     }
 
     let more_allowed = allowed.len() > limit;
@@ -166,16 +190,20 @@ pub(crate) async fn search_messages(inner: &Inner, args: JsonObject) -> Result<S
     let next_cursor = if more_allowed {
         // Следующая страница начинается сразу после последнего выданного письма.
         allowed.last().map(|(headers, _)| headers.id.uid)
-    } else if stopped_at_scan_limit {
-        // Предел просмотра: продолжить с места остановки.
-        candidates.get(scanned.saturating_sub(1)).copied()
+    } else if stopped.is_some() {
+        // Предел просмотра: продолжить с места остановки (с первого непроверенного письма:
+        // курсор выдаёт письма с UID меньше своего).
+        match scanned.checked_sub(1) {
+            Some(last) => candidates.get(last).copied(),
+            None => candidates.first().map(|uid| uid.saturating_add(1)),
+        }
     } else {
         None
     };
 
     let messages: Vec<Value> = allowed
         .iter()
-        .map(|(headers, _)| Value::Object(summary(headers)))
+        .map(|(headers, _)| Value::Object(summary(headers, &inner.config.message_ids)))
         .collect();
     let mut result = json!({"folder": folder, "messages": messages});
     if let Some(uid) = next_cursor {
@@ -187,11 +215,8 @@ pub(crate) async fn search_messages(inner: &Inner, args: JsonObject) -> Result<S
             }
             .encode()
         );
-        if !more_allowed {
-            result["note"] = json!(format!(
-                "the search stopped after checking {MAX_SCAN} messages; pass `next_cursor` as \
-                 `cursor` to continue, or narrow the criteria"
-            ));
+        if let (false, Some(note)) = (more_allowed, stopped) {
+            result["note"] = json!(note);
         }
     }
     // Журнал — до фильтра и проверки размера: что бы ни вернулось агенту дальше (в том
