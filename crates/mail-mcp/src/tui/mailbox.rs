@@ -6,7 +6,8 @@
 //!
 //! Здесь же каталоги для сохранения вложений (`allow_path`): на macOS они действуют только
 //! после одобрения владельцем (`mcp_kit::approval`, служба `mail-mcp.access`), поэтому
-//! сохраняются отдельным действием — сначала одобрение, затем `profiles.toml`.
+//! сохраняются отдельным действием — сначала одобрение, затем `profiles.toml`. Последняя
+//! строка — уровень логов: сохраняется сразу после ввода, одобрения не требует.
 
 use std::path::{Path, PathBuf};
 
@@ -57,6 +58,7 @@ pub enum Row {
     Dir(usize),
     AddDir,
     SaveDirs,
+    LogLevel,
 }
 
 impl Row {
@@ -80,6 +82,7 @@ impl Row {
             Self::Dir(_) => "",
             Self::AddDir => "[ + Add directory ]",
             Self::SaveDirs => "[ Save directories ]",
+            Self::LogLevel => "Log level",
         }
     }
 
@@ -255,7 +258,7 @@ impl MailboxForm {
         }
         rows.extend([Row::Check, Row::RemoveCredentials]);
         rows.extend((0..self.dirs.len()).map(Row::Dir));
-        rows.extend([Row::AddDir, Row::SaveDirs]);
+        rows.extend([Row::AddDir, Row::SaveDirs, Row::LogLevel]);
         rows
     }
 
@@ -592,9 +595,9 @@ mod tests {
     fn selection_stays_in_range_when_rows_shrink() {
         let mut form = MailboxForm::new(Some(account()), Credentials::default());
         form.move_selection(100);
-        assert_eq!(form.current_row(), Row::SaveDirs);
+        assert_eq!(form.current_row(), Row::LogLevel);
         form.toggle_auth().unwrap();
-        assert_eq!(form.current_row(), Row::SaveDirs);
+        assert_eq!(form.current_row(), Row::LogLevel);
         form.move_selection(-100);
         assert_eq!(form.current_row(), Row::Provider);
     }

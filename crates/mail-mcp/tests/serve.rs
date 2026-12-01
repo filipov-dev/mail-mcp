@@ -16,17 +16,34 @@ use tokio::process::{Child, Command};
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn serve(config_dir: &std::path::Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_mail-mcp"))
+    command(config_dir, &[]).spawn().unwrap()
+}
+
+/// `serve` с дополнительными аргументами.
+fn command(config_dir: &std::path::Path, extra: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mail-mcp"));
+    command
         .args(["serve", "--profile", "ci-serve-contract"])
+        .args(extra)
         .env("MAIL_MCP_CONFIG_DIR", config_dir)
         .env_remove("RUST_LOG")
         .env_remove("MAIL_MCP_PROFILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
+        .kill_on_drop(true);
+    command
+}
+
+fn write_profile(config_dir: &std::path::Path, settings: &str) {
+    std::fs::write(
+        config_dir.join("profiles.toml"),
+        format!(
+            "[profiles.ci-serve-contract]\nhost = \"imap.example.com\"\nusername = \"me\"\n\
+             {settings}\n"
+        ),
+    )
+    .unwrap();
 }
 
 fn line(value: Value) -> Vec<u8> {
@@ -119,6 +136,69 @@ async fn lists_read_only_tools() {
         .unwrap()
         .unwrap();
     assert!(status.success());
+}
+
+/// Прежняя регистрация с удалёнными параметрами: вместо инструментов почты сервер сообщает,
+/// что нужно открыть `mail-mcp ui`, и выходит с кодом 2.
+#[tokio::test]
+async fn removed_options_start_only_a_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    for extra in [&["--allow-path", "/tmp"][..], &["--log-level=debug"]] {
+        let mut child = command(dir.path(), extra).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let client = tokio::time::timeout(TIMEOUT, ().serve((stdout, stdin)))
+            .await
+            .unwrap()
+            .unwrap();
+        let tools = client.list_all_tools().await.unwrap();
+        let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        assert_eq!(names, ["setup_required"]);
+        client.cancel().await.unwrap();
+        let output = tokio::time::timeout(TIMEOUT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(err.contains(&format!("`{}`", extra.join(" "))), "{err}");
+        assert!(err.contains("mail-mcp ui"), "{err}");
+        // До профиля и хранилища дело не доходит.
+        assert!(!err.contains("does not exist"), "{err}");
+    }
+    let output = command(dir.path(), &["--allow-write"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn log_level_comes_from_the_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    // Срок журнала вне допустимого: сервер его не чистит и каталог данных не трогает.
+    let start = |log_level: &str| {
+        write_profile(
+            dir.path(),
+            &format!("journal_retention_days = 0\nlog_level = \"{log_level}\""),
+        );
+        command(dir.path(), &[])
+            .env("RUST_LOG", "error")
+            .stdin(Stdio::null())
+            .output()
+    };
+    let output = start("info").await.unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("starting the mail MCP server"), "{err}");
+
+    let output = start("=[").await.unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("invalid `log_level` `=[`"), "{err}");
+    assert!(err.contains("mail-mcp ui"), "{err}");
 }
 
 #[tokio::test]

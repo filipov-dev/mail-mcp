@@ -294,8 +294,7 @@ output as `[]`. Filters cannot read the environment or files.
 - Size: results larger than {max} bytes are rejected with an error; ask for less (`limit`, \
 `max_text_chars`) or select less with `jq`.
 - Local files: `save_attachment` writes only new files inside the allowed directories: {dirs}. \
-Existing files are never overwritten; the user can allow more directories in the profile \
-settings.
+Existing files are never overwritten; the user can allow more directories in `mail-mcp ui`.
 - Errors: mailbox errors (network, sign-in, expired token) come back as tool errors; if sign-in \
 fails, ask the user to check the profile in `mail-mcp ui`. Never ask the user for passwords or \
 tokens in the conversation.",

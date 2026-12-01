@@ -19,20 +19,20 @@ use mail_mcp_core::journal::{FileJournal, Journal as _, JournalEntry, JournalFil
 use mail_mcp_core::policy::{MessageText, Policy};
 use mail_mcp_core::server::DEFAULT_MAX_MESSAGE_BYTES;
 use mcp_kit::approval;
-use mcp_kit::registrations::{self, ConfigPaths, Found, ServerIdentity};
+use mcp_kit::registrations::{self, ConfigPaths, Registration};
 
 use super::input::SecretText;
 use super::mailbox::Credentials;
 use super::marks::thread_searches;
 use super::preview::{self, PreviewData, PreviewMessage};
 use crate::approved::{self, LoadedValue, Saved};
+use crate::clients::claude::SystemRunner;
+use crate::clients::repair::{self, Place};
+use crate::clients::{IDENTITY, codex};
 use crate::profiles::{Profile, ProfileRepo};
 
 /// Имя бинарника.
 pub const BIN: &str = "mail-mcp";
-/// Профиль по умолчанию и переменная окружения с профилем (как у `serve`).
-pub const DEFAULT_PROFILE: &str = "default";
-pub const PROFILE_ENV: &str = "MAIL_MCP_PROFILE";
 
 /// Всё, что TUI показывает о профиле. Без секретов: о паролях и токенах — только наличие.
 #[derive(Debug, Clone)]
@@ -63,6 +63,21 @@ pub struct CheckResult {
     pub folders: Vec<String>,
 }
 
+/// Регистрация сервера в MCP-клиенте для вкладки Clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientEntry {
+    pub registration: Registration,
+    /// Команда, которую запись получит при исправлении; `Err` — как исправить вручную.
+    pub repair: Result<String, String>,
+}
+
+/// Регистрации и то, что прочитать не удалось.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Clients {
+    pub entries: Vec<ClientEntry>,
+    pub problems: Vec<String>,
+}
+
 /// Сервисная часть TUI. Ошибки — текстом для строки состояния, без секретов.
 pub trait Backend {
     /// Имена профилей из `profiles.toml`.
@@ -75,9 +90,9 @@ pub trait Backend {
     /// Пишет секрет в системное хранилище.
     fn set_secret(&self, profile: &str, kind: SecretKind, value: &SecretText)
     -> Result<(), String>;
-    /// Удаляет пароль приложения и токены OAuth профиля.
+    /// Удаляет все секреты профиля из системного хранилища.
     fn remove_credentials(&self, profile: &str) -> Result<(), String>;
-    /// Удаляет профиль: секреты, запись `profiles.toml`, одобренные настройки.
+    /// Удаляет профиль: сначала одобрения, затем секреты, кэш и запись `profiles.toml`.
     fn delete_profile(&self, profile: &str) -> Result<(), String>;
     /// Сохраняет политику; расширение — после одобрения владельца.
     fn save_policy(&self, profile: &str, policy: &Policy) -> Result<Saved, String>;
@@ -96,8 +111,12 @@ pub trait Backend {
     /// на других ОС без запроса), затем `profiles.toml`. Отказ — ошибка, файл не меняется.
     /// Возвращает сохранённые каталоги (после разрешения ссылок) и был ли запрос.
     fn save_dirs(&self, profile: &str, dirs: &[PathBuf]) -> Result<(Vec<PathBuf>, bool), String>;
+    /// Меняет уровень логов в `profiles.toml`; `None` — по умолчанию.
+    fn save_log_level(&self, profile: &str, level: Option<&str>) -> Result<(), String>;
     /// Регистрации сервера в MCP-клиентах.
-    fn registrations(&self) -> Found;
+    fn registrations(&self) -> Clients;
+    /// Исправляет регистрацию ([`repair::repair`]). Возвращает сообщение для владельца.
+    fn repair_registration(&self, registration: &Registration) -> Result<String, String>;
     /// Вход в ящик с сохранёнными настройками и учётными данными.
     fn check_connection(
         &self,
@@ -287,8 +306,8 @@ impl Backend for SystemBackend {
     fn delete_profile(&self, profile: &str) -> Result<(), String> {
         self.repo
             .remove(profile, self.store.as_ref())
-            .map_err(chain)?;
-        approved::remove(profile).map_err(chain)
+            .map(drop)
+            .map_err(chain)
     }
 
     fn save_policy(&self, profile: &str, policy: &Policy) -> Result<Saved, String> {
@@ -311,8 +330,7 @@ impl Backend for SystemBackend {
         };
         data.allow_path = dirs.to_vec();
         data.validate().map_err(chain)?;
-        // Тот же API и та же служба (`mail-mcp.access`), что читает `serve`
-        // (`setup::resolve_dirs` через `approval::resolve_with`).
+        // Та же служба (`mail-mcp.access`), что читает `serve` (`setup::resolve_dirs`).
         let saved = approval::save_access(approved::BIN, profile, &data.access(), |access| {
             data.allow_path = access.allow_path.clone();
             self.repo.save(profile, &data).map_err(chain)
@@ -325,6 +343,14 @@ impl Backend for SystemBackend {
             return Err("save the mailbox first".into());
         };
         data.journal_retention_days = days;
+        self.repo.save(profile, &data).map_err(chain)
+    }
+
+    fn save_log_level(&self, profile: &str, level: Option<&str>) -> Result<(), String> {
+        let Some(mut data) = self.repo.get(profile).map_err(chain)? else {
+            return Err("save the mailbox first".into());
+        };
+        data.log_level = level.map(str::to_owned);
         self.repo.save(profile, &data).map_err(chain)
     }
 
@@ -355,16 +381,40 @@ impl Backend for SystemBackend {
         crate::cache::forget(self.store.as_ref(), profile, &path).map_err(chain)
     }
 
-    fn registrations(&self) -> Found {
+    fn registrations(&self) -> Clients {
         let cwd = std::env::current_dir().ok();
-        registrations::find(
-            &ConfigPaths::discover(cwd.as_deref()),
-            &ServerIdentity {
-                exe_stem: BIN,
-                default_profile: DEFAULT_PROFILE,
-                profile_env: PROFILE_ENV,
-            },
-        )
+        let found = registrations::find(&ConfigPaths::discover(cwd.as_deref()), &IDENTITY);
+        let exe = std::env::current_exe();
+        let plan = |registration: &Registration| {
+            let exe = exe.as_deref().map_err(text)?;
+            let place = Place {
+                exe,
+                cwd: cwd.as_deref(),
+            };
+            repair::plan(registration, place).map(|spec| spec.display())
+        };
+        Clients {
+            entries: found
+                .registrations
+                .into_iter()
+                .map(|registration| ClientEntry {
+                    repair: plan(&registration),
+                    registration,
+                })
+                .collect(),
+            problems: found.problems,
+        }
+    }
+
+    fn repair_registration(&self, registration: &Registration) -> Result<String, String> {
+        let exe = std::env::current_exe().map_err(text)?;
+        let cwd = std::env::current_dir().ok();
+        let codex_home = codex::default_codex_home().map_err(chain)?;
+        let place = Place {
+            exe: &exe,
+            cwd: cwd.as_deref(),
+        };
+        repair::repair(&mut SystemRunner, &codex_home, registration, place)
     }
 
     async fn check_connection(

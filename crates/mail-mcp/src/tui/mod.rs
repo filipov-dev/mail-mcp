@@ -2,7 +2,8 @@
 //!
 //! Экраны: профили (слева), справа вкладки Mailbox (ящик и учётные данные), Rules (режим и
 //! правила выдачи писем, предпросмотр по черновику правил, ручные отметки писем — [`marks`],
-//! экспорт и импорт правил — [`transfer`]), Journal (журнал выдачи), Clients (регистрации в MCP-клиентах).
+//! экспорт и импорт правил — [`transfer`]), Journal (журнал выдачи), Clients (регистрации в
+//! MCP-клиентах и их исправление).
 //!
 //! Устроен как TUI `mcp_kit::tui` (тот же вид и клавиши), но со своим циклом: адаптер
 //! mcp-kit знает только права профиля, ключ и инструменты, а здесь нужны ящик, политика и
@@ -90,7 +91,7 @@ async fn event_loop(
 
 /// Перечитывает профили и регистрации, затем выбранный профиль.
 async fn reload<B: Backend>(backend: &B, app: &mut App, prefer: Option<&str>) {
-    app.registrations = backend.registrations();
+    app.clients = backend.registrations();
     if let Some(name) = app.set_profiles(backend.profile_names(), prefer) {
         load_profile(backend, app, &name);
     }
@@ -193,6 +194,24 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
             }
             Err(err) => app.set_status(format!("not saved: {err}")),
         },
+        Command::SaveLogLevel { profile, level } => {
+            match backend.save_log_level(&profile, level.as_deref()) {
+                Ok(()) => {
+                    app.log_level_saved(&profile, level);
+                    app.set_status("log level saved: restart the MCP client to use it");
+                }
+                Err(err) => app.set_status(format!("not saved: {err}")),
+            }
+        }
+        Command::RepairRegistration(registration) => {
+            let (status, message) = match backend.repair_registration(&registration) {
+                Ok(message) => ("registered again", message),
+                Err(err) => ("not registered", format!("Not registered again: {err}")),
+            };
+            app.client_message = Some(message);
+            app.clients = backend.registrations();
+            app.set_status(status);
+        }
         Command::SaveHeaderCache { profile, enabled } => {
             match backend.save_header_cache(&profile, enabled) {
                 Ok(()) => {
@@ -261,9 +280,9 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
             Ok((saved, prompted)) => {
                 app.dirs_saved(&profile, saved);
                 app.set_status(if prompted {
-                    "directories saved and approved"
+                    "directories saved and approved: restart the MCP client to use them"
                 } else {
-                    "directories saved"
+                    "directories saved: restart the MCP client to use them"
                 });
             }
             // Отказ владельца: прежние каталоги и одобрение не меняются.
@@ -416,11 +435,11 @@ mod tests {
     use mail_api::message::MessageHeaders;
     use mail_mcp_core::journal::{JournalEntry, JournalFilter};
     use mail_mcp_core::policy::Policy;
-    use mcp_kit::registrations::Found;
+    use mcp_kit::registrations::{self, Registration};
 
     use super::app::tests::{account, data};
     use super::app::{Focus, Tab};
-    use super::backend::{CheckResult, ProfileData};
+    use super::backend::{CheckResult, ClientEntry, Clients, ProfileData};
     use super::input::SecretText;
     use super::preview::PreviewData;
     use super::*;
@@ -437,6 +456,7 @@ mod tests {
         preview: Option<PreviewData>,
         /// Что сервер находит по цепочке.
         thread: Vec<MessageHeaders>,
+        clients: Clients,
     }
 
     impl Fake {
@@ -516,8 +536,16 @@ mod tests {
             self.call(format!("erase_cache {profile}"));
             Ok(())
         }
-        fn registrations(&self) -> Found {
-            Found::default()
+        fn save_log_level(&self, profile: &str, level: Option<&str>) -> Result<(), String> {
+            self.call(format!("log_level {profile} {level:?}"));
+            Ok(())
+        }
+        fn registrations(&self) -> Clients {
+            self.clients.clone()
+        }
+        fn repair_registration(&self, registration: &Registration) -> Result<String, String> {
+            self.call(format!("repair {}", registration.name));
+            Ok(format!("{} repaired", registration.name))
         }
         async fn check_connection(
             &self,
@@ -730,8 +758,132 @@ mod tests {
             ..Fake::default()
         };
         execute(&fake, &mut app, command).await;
-        assert_eq!(app.status, "directories saved and approved");
+        assert!(
+            app.status.starts_with("directories saved and approved"),
+            "{}",
+            app.status
+        );
         assert!(!app.is_dirty());
+    }
+
+    /// Регистрации Claude Code: имя и аргументы.
+    fn clients(entries: &[(&str, &[&str])]) -> Clients {
+        let servers: serde_json::Map<_, _> = entries
+            .iter()
+            .map(|(name, args)| {
+                let entry = serde_json::json!({ "command": "/bin/mail-mcp", "args": args });
+                ((*name).to_owned(), entry)
+            })
+            .collect();
+        let json = serde_json::json!({ "mcpServers": servers }).to_string();
+        Clients {
+            entries: registrations::claude_json(&json, &crate::clients::IDENTITY)
+                .unwrap()
+                .into_iter()
+                .map(|registration| ClientEntry {
+                    repair: if registration.name == "by-hand" {
+                        Err("edit it by hand".into())
+                    } else {
+                        Ok("/bin/mail-mcp serve".into())
+                    },
+                    registration,
+                })
+                .collect(),
+            problems: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn old_registrations_are_shown_and_repaired_after_confirmation() {
+        let fake = Fake {
+            names: RefCell::new(vec!["home".into(), "work".into()]),
+            clients: clients(&[
+                ("a-current", &["serve", "--profile", "work"]),
+                (
+                    "b-old",
+                    &["serve", "--profile", "work", "--log-level", "debug"],
+                ),
+                (
+                    "by-hand",
+                    &["serve", "--profile", "gone", "--allow-path=/x"],
+                ),
+                ("c-home", &["serve", "--profile", "home", "--allow-write"]),
+            ]),
+            ..Fake::default()
+        };
+        let mut app = App::new();
+        reload(&fake, &mut app, Some("work")).await;
+        app.tab = Tab::Clients;
+        app.focus = Focus::Details;
+        // Записи профиля и запись несуществующего профиля, но не соседнего.
+        let names: Vec<_> = app
+            .client_entries()
+            .iter()
+            .map(|entry| entry.registration.name.clone())
+            .collect();
+        assert_eq!(names, ["a-current", "b-old", "by-hand"]);
+
+        assert_eq!(press(&mut app, KeyCode::Char('f')), Command::None);
+        assert_eq!(app.status, "nothing to repair");
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('f'));
+        let Some(Prompt::Confirm { lines, .. }) = &app.prompt else {
+            panic!("{:?} {}", app.prompt, app.status);
+        };
+        let text = lines.join("\n");
+        assert!(text.contains("`b-old` in Claude Code"), "{text}");
+        assert!(text.contains("`--log-level debug`"), "{text}");
+        assert_eq!(press(&mut app, KeyCode::Char('n')), Command::None);
+        assert!(!fake.calls.borrow().iter().any(|c| c.starts_with("repair")));
+
+        // Черновики профиля при исправлении не теряются.
+        app.detail
+            .as_mut()
+            .unwrap()
+            .mailbox
+            .set_text(mailbox::Row::Username, "new@example.com");
+        press(&mut app, KeyCode::Char('f'));
+        let command = press(&mut app, KeyCode::Char('y'));
+        execute(&fake, &mut app, command).await;
+        assert!(fake.calls.borrow().iter().any(|c| c == "repair b-old"));
+        assert_eq!(app.client_message.as_deref(), Some("b-old repaired"));
+        assert!(app.is_dirty());
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.prompt.is_none());
+        assert!(app.status.contains("by hand"), "{}", app.status);
+    }
+
+    #[tokio::test]
+    async fn log_level_is_checked_saved_and_reset() {
+        let fake = Fake {
+            names: RefCell::new(vec!["work".into()]),
+            ..Fake::default()
+        };
+        let mut app = App::new();
+        reload(&fake, &mut app, None).await;
+        app.focus = Focus::Details;
+        // Строка уровня логов — последняя.
+        for _ in 0..30 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(type_text(&mut app, "=["), Command::None);
+        assert!(app.status.starts_with("not saved"), "{}", app.status);
+
+        for (text, level) in [("debug", Some("debug")), (" ", None)] {
+            press(&mut app, KeyCode::Enter);
+            let command = type_text(&mut app, text);
+            execute(&fake, &mut app, command).await;
+            assert!(app.status.contains("restart"), "{}", app.status);
+            assert_eq!(app.detail.as_ref().and_then(|d| d.log_level()), level);
+        }
+        let calls = fake.calls.borrow();
+        assert!(calls.iter().any(|c| c == "log_level work Some(\"debug\")"));
+        assert!(calls.iter().any(|c| c == "log_level work None"));
     }
 
     fn press(app: &mut App, code: KeyCode) -> Command {

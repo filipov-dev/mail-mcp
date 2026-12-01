@@ -1,15 +1,17 @@
 //! Регистрация MCP-сервера в клиентах (Claude Code, Codex).
 //!
-//! Пишет `connect`; читает (для TUI и подсказок `connect`) `mcp_kit::registrations`.
+//! Пишет `connect` и исправление записи из TUI ([`repair`]); читает (для TUI и подсказок
+//! `connect`) `mcp_kit::registrations`.
 
 pub mod claude;
 pub mod codex;
+pub mod repair;
 
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
-use mcp_kit::registrations::ServerIdentity;
+use mcp_kit::registrations::{self, ServerIdentity};
 
 use crate::setup::{DEFAULT_PROFILE, PROFILE_ENV};
 
@@ -114,7 +116,7 @@ pub fn validate_server_name(name: &str) -> anyhow::Result<()> {
 }
 
 /// Команда запуска сервера, которую получает MCP-клиент: `<exe> serve --profile <p>`. Ни
-/// учётных данных, ни флагов доступа и политики в ней нет.
+/// учётных данных, ни настроек в ней нет.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSpec {
     /// Имя сервера в конфигурации клиента.
@@ -138,11 +140,7 @@ impl ServerSpec {
         Ok(Self {
             name: name.to_owned(),
             command,
-            args: vec![
-                "serve".to_owned(),
-                "--profile".to_owned(),
-                profile.to_owned(),
-            ],
+            args: registrations::serve_args(profile),
         })
     }
 
@@ -203,7 +201,7 @@ mod tests {
         let spec = ServerSpec::new("mail", &exe, "default").unwrap();
         assert_eq!(spec.name, "mail");
         assert_eq!(spec.command, TEST_EXE);
-        // Ни флагов доступа, ни политики: только профиль.
+        // Только профиль.
         assert_eq!(spec.args, ["serve", "--profile", "default"]);
     }
 

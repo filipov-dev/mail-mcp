@@ -96,7 +96,7 @@ impl SaveDirs {
         if !self.roots.iter().any(|root| dir.starts_with(root)) {
             return Err(ToolError::new(format!(
                 "`{save_to}` is outside the allowed directories ({}); the user can allow more \
-                 directories in the profile settings",
+                 directories in `mail-mcp ui`",
                 self.describe()
             )));
         }

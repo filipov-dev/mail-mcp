@@ -1,13 +1,12 @@
 //! `mail-mcp serve` — MCP-сервер профиля через stdio.
 //!
 //! stdout занят протоколом MCP; логи, предупреждения и ошибки запуска — только в stderr. При
-//! старте сервер не ходит в сеть и не читает секретов: ящик подключается при первом вызове
-//! инструмента ([`crate::setup`]). Политику и ящик меняет только `mail-mcp ui`; флаги
-//! `serve` права только сужают (`--allow-path`).
+//! старте сервер не ходит в сеть и не читает пароль и токены: ящик подключается при первом
+//! вызове инструмента. Из системного хранилища при старте читаются одобренные значения и
+//! ключ подписи `id` писем (нет — создаётся), см. [`crate::setup`]. Всё, кроме имени
+//! профиля, настраивается только в `mail-mcp ui`.
 
-use std::path::PathBuf;
-
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 use clap::Args;
 use mcp_kit::approval;
 use rmcp::ServiceExt;
@@ -22,8 +21,8 @@ use crate::approved::BIN;
 use crate::profiles::ProfileRepo;
 use crate::setup::{DEFAULT_PROFILE, PROFILE_ENV, Setup, Sources};
 
-/// Уровень логов в stderr, если не задан ни `--log-level`, ни `RUST_LOG`.
-const DEFAULT_LOG_LEVEL: &str = "warn";
+/// Уровень логов в stderr, если его нет ни в профиле, ни в `RUST_LOG`.
+pub const DEFAULT_LOG_LEVEL: &str = "warn";
 
 /// Цели логов, которые никогда не пишутся подробнее `warn`, что бы ни просил `RUST_LOG`:
 /// `async-imap` и `imap-proto` на уровне trace пишут команды IMAP целиком (с `LOGIN` и
@@ -31,20 +30,20 @@ const DEFAULT_LOG_LEVEL: &str = "warn";
 const QUIET_TARGETS: [&str; 3] = ["async_imap", "imap_proto", "rmcp"];
 
 const SERVE_HELP: &str = "\
-The server only reads mail. Which messages the agent sees is decided by the mail policy of the \
-profile (mode and allow rules), set only in `mail-mcp ui`; without an approved policy no \
-messages are visible. Policy changes take effect without restarting the server.
+All settings are in the profile and change only in `mail-mcp ui`.
 
-The mailbox settings and credentials (app password or OAuth) are set only in `mail-mcp ui` and \
-read from the system keychain on the first tool call that needs the mailbox; the server starts \
+The server only reads mail. Which messages the agent sees is decided by the mail policy of the \
+profile (mode and allow rules); without an approved policy no messages are visible. Policy changes take effect without restarting the server.
+
+The mailbox settings and credentials (app password or OAuth) are read from the system keychain; \
+the credentials are read on the first tool call that needs the mailbox. The server starts \
 without them and tools then return an error with a hint.
 
 Local files: attachments are saved only to the working directory (unless it is the filesystem \
 root or the home directory), the system temp directory, and the extra directories of the \
-profile (allow_path, approved on macOS). --allow-path only narrows those directories. Existing \
-files are never overwritten.
+profile (on macOS, only the ones approved there). Existing files are never overwritten.
 
-Logs go to stderr only (stdout carries the MCP protocol). The level comes from --log-level, \
+Logs go to stderr only (stdout carries the MCP protocol). The level comes from the profile, \
 otherwise from RUST_LOG, otherwise `warn`; IMAP and MCP protocol logs never go above `warn`, so \
 passwords and message texts are not logged.";
 
@@ -54,18 +53,10 @@ pub struct ServeArgs {
     /// Profile (one mailbox).
     #[arg(long, env = PROFILE_ENV, default_value = DEFAULT_PROFILE)]
     pub profile: String,
-    /// Limit the extra directories of the profile to this one (must be inside one of them).
-    /// Repeatable.
-    #[arg(long, value_name = "DIR")]
-    pub allow_path: Vec<PathBuf>,
-    /// Log level or filter for stderr, like `info` or `mail_mcp=debug`.
-    #[arg(long, value_name = "FILTER")]
-    pub log_level: Option<String>,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
-    init_logging(args.log_level.as_deref())?;
-    let setup = load_setup(&args.profile, &args.allow_path)?;
+    let setup = load_setup(&args.profile)?;
     tracing::info!(profile = %args.profile, "starting the mail MCP server");
     let running = setup
         .server()
@@ -76,29 +67,42 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Собирает сервер профиля с системными хранилищами и печатает предупреждения в stderr.
-pub fn load_setup(profile: &str, allow_path: &[PathBuf]) -> anyhow::Result<Setup> {
+/// Включает логи с уровнем из профиля, собирает сервер профиля с системными хранилищами и
+/// печатает предупреждения в stderr. Общая часть `serve` и `call`.
+pub fn load_setup(profile: &str) -> anyhow::Result<Setup> {
     let repo = ProfileRepo::open_default()?;
+    // Профиля нет или файл не читается — логи по умолчанию; об этом предупредит `Setup::load`.
+    let saved = repo.get(profile).ok().flatten();
+    init_logging(saved.as_ref().and_then(|saved| saved.log_level.as_deref()))
+        .with_context(|| format!("profile `{profile}` is invalid; fix it in `{BIN} ui`"))?;
     let approvals = approval::platform_store(BIN);
-    let setup = Setup::load(
-        profile,
-        allow_path,
-        &repo,
-        approvals.as_deref(),
-        &Sources::system(),
-    )?;
+    let setup = Setup::load(profile, &repo, approvals.as_deref(), &Sources::system())?;
     for warning in &setup.warnings {
         eprintln!("{BIN}: {warning}");
     }
     Ok(setup)
 }
 
-/// Логи — только в stderr: stdout занят протоколом MCP.
+/// Логи — только в stderr: stdout занят протоколом MCP. `level` — `log_level` профиля; без
+/// него — `RUST_LOG`, иначе [`DEFAULT_LOG_LEVEL`].
 pub fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
     let subscriber = subscriber(level, std::io::stderr)?;
     // Повторная инициализация (тесты) не ошибка: остаётся первый подписчик.
     let _ = tracing::subscriber::set_global_default(subscriber);
     Ok(())
+}
+
+/// Проверяет `log_level` профиля так же, как запуск сервера.
+pub fn check_log_filter(filter: &str) -> anyhow::Result<()> {
+    parse_log_filter(filter).map(drop)
+}
+
+fn parse_log_filter(filter: &str) -> anyhow::Result<EnvFilter> {
+    // Пустой фильтр выключил бы и предупреждения.
+    if filter.trim().is_empty() {
+        bail!("`log_level` is empty");
+    }
+    EnvFilter::try_new(filter).map_err(|err| anyhow!("invalid `log_level` `{filter}`: {err}"))
 }
 
 /// Подписчик логов с фильтром: уровень из `level`, иначе `RUST_LOG`, иначе `warn`; цели
@@ -115,8 +119,7 @@ where
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
     let mut filter = match level {
-        Some(level) => EnvFilter::try_new(level)
-            .map_err(|err| anyhow!("invalid --log-level `{level}`: {err}"))?,
+        Some(level) => parse_log_filter(level)?,
         None => {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_LEVEL))
         }
@@ -181,17 +184,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_flags() {
-        let args =
-            Wrapper::try_parse_from(["serve", "--profile", "work", "--allow-path", "/tmp/a"])
-                .unwrap()
-                .serve;
+    fn only_the_profile_is_an_option() {
+        let args = Wrapper::try_parse_from(["serve", "--profile", "work"])
+            .unwrap()
+            .serve;
         assert_eq!(args.profile, "work");
-        assert_eq!(args.allow_path, [PathBuf::from("/tmp/a")]);
-        // Флагов, которые расширяют доступ или меняют политику, нет.
         for flag in [
+            "--allow-path",
+            "--log-level",
             "--allow-write",
-            "--allow-destructive",
             "--mode",
             "--http",
             "--password",
@@ -232,7 +233,13 @@ mod tests {
 
     #[test]
     fn invalid_log_level_is_an_error() {
-        assert!(subscriber(Some("=["), std::io::sink).is_err());
+        for filter in ["=[", "", " "] {
+            assert!(subscriber(Some(filter), std::io::sink).is_err());
+            let err = check_log_filter(filter).unwrap_err().to_string();
+            assert!(err.contains("log_level"), "{err}");
+        }
+        check_log_filter("info").unwrap();
+        check_log_filter("mail_mcp=debug,warn").unwrap();
     }
 
     #[test]

@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::bail;
 use async_trait::async_trait;
 use mail_api::MailError;
 use mail_api::account::{AccountConfig, AuthMethod};
@@ -26,7 +25,6 @@ use mail_mcp_core::message_id::MessageIds;
 use mail_mcp_core::policy::Policy;
 use mail_mcp_core::policy_store::PolicySource;
 use mail_mcp_core::server::{MailServer, ServerConfig, StoreProvider, StoreSession};
-use mcp_kit::AccessRequest;
 use mcp_kit::approval::{self, ApprovalStore};
 
 use crate::approved::{self, LoadedValue};
@@ -82,12 +80,10 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Собирает сервер профиля `profile`. `allow_path` — флаги `--allow-path`: только
-    /// сужают каталоги профиля. `approvals` — одобренные права (macOS), `None` — платформа
-    /// без одобрения.
+    /// Собирает сервер профиля `profile`. `approvals` — одобренные права (macOS), `None` —
+    /// платформа без одобрения.
     pub fn load(
         profile: &str,
-        allow_path: &[PathBuf],
         repo: &ProfileRepo,
         approvals: Option<&dyn ApprovalStore>,
         sources: &Sources,
@@ -112,13 +108,7 @@ impl Setup {
             }
         };
 
-        let extra_dirs = resolve_dirs(
-            profile,
-            saved.as_ref(),
-            allow_path,
-            approvals,
-            &mut warnings,
-        )?;
+        let extra_dirs = resolve_dirs(profile, saved.as_ref(), approvals, &mut warnings);
 
         // Одобренный ящик при старте нужен только для адреса в инструкциях; доверенные
         // `authserv-id` берутся из одобренных настроек на каждом вызове
@@ -231,37 +221,29 @@ fn message_ids(
     }
 }
 
-/// Каталоги `allow_path` профиля: урезанные до одобренных (macOS) и суженные флагами.
+/// Каталоги `allow_path` профиля, на macOS — урезанные до одобренных.
 ///
-/// Флаг сверх профиля — ошибка запуска (её просили явно). Испорченные каталоги профиля
-/// (относительный путь) запуск не останавливают: сервер работает без дополнительных
-/// каталогов и предупреждает.
+/// Испорченные каталоги профиля (относительный путь) запуск не останавливают: сервер
+/// работает без дополнительных каталогов и предупреждает.
 fn resolve_dirs(
     profile: &str,
     saved: Option<&Profile>,
-    allow_path: &[PathBuf],
     approvals: Option<&dyn ApprovalStore>,
     warnings: &mut Vec<String>,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> Vec<PathBuf> {
     let configured = saved.map(Profile::access).unwrap_or_default();
-    let request = AccessRequest::from_flags(false, false, allow_path.to_vec());
-    match approval::resolve_with(approvals, profile, &configured, &request) {
-        Ok(resolved) => {
-            if let Some(warning) = resolved.verified.warning(approved::BIN, profile) {
-                warnings.push(warning);
-            }
-            Ok(resolved.access.allow_path)
+    match approval::verify(approvals, profile, &configured) {
+        Ok(verified) => {
+            warnings.extend(verified.warning(approved::BIN, profile));
+            verified.effective.allow_path
         }
-        Err(err) if !allow_path.is_empty() => bail!(
-            "{err}. --allow-path only narrows the directories of the profile; change them with \
-             `mail-mcp ui` (profile `{profile}`)"
-        ),
         Err(err) => {
             warnings.push(format!(
                 "the allowed directories of profile `{profile}` are invalid ({err}); saving \
-                 attachments is limited to the working and temporary directories"
+                 attachments is limited to the working and temporary directories. Fix them in \
+                 `mail-mcp ui`"
             ));
-            Ok(Vec::new())
+            Vec::new()
         }
     }
 }
@@ -579,7 +561,7 @@ mod tests {
     #[test]
     fn starts_without_profile_and_approvals() {
         let dir = tempfile::tempdir().unwrap();
-        let setup = Setup::load("work", &[], &repo(dir.path()), None, &empty_sources()).unwrap();
+        let setup = Setup::load("work", &repo(dir.path()), None, &empty_sources()).unwrap();
         assert_eq!(setup.config.profile, "work");
         assert_eq!(setup.config.mailbox, "");
         assert!(setup.config.authserv_ids.is_empty());
@@ -589,7 +571,7 @@ mod tests {
         assert!(text.contains("no approved policy"), "{text}");
         // Минимальная политика: не видно ничего.
         assert_eq!(setup.policy.current(), Policy::default());
-        assert!(Setup::load("a b", &[], &repo(dir.path()), None, &empty_sources()).is_err());
+        assert!(Setup::load("a b", &repo(dir.path()), None, &empty_sources()).is_err());
     }
 
     #[test]
@@ -597,7 +579,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut sources = empty_sources();
         sources.account = Arc::new(|_: &str| anyhow::bail!("keychain is locked"));
-        let setup = Setup::load("work", &[], &repo(dir.path()), None, &sources).unwrap();
+        let setup = Setup::load("work", &repo(dir.path()), None, &sources).unwrap();
         assert!(setup.config.authserv_ids.is_empty());
         assert!(setup.warnings.join("\n").contains("locked"));
     }
@@ -613,7 +595,7 @@ mod tests {
             Arc::new(Mutex::new(Some(Policy::default()))),
             Arc::new(Mutex::new(Some(account("imap.yandex.ru")))),
         );
-        let setup = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        let setup = Setup::load("work", &repo, None, &sources).unwrap();
         // Адрес — из одобренных настроек, а не из profiles.toml; доверенные `authserv-id`
         // не фиксируются при старте, а берутся на каждом вызове (`session`).
         assert_eq!(setup.config.mailbox, "me@example.com");
@@ -688,7 +670,7 @@ mod tests {
         let repo = repo(dir.path());
         let sources = empty_sources();
         // Без одобренного ящика ключ не создаётся.
-        Setup::load("work", &[], &repo, None, &sources).unwrap();
+        Setup::load("work", &repo, None, &sources).unwrap();
         assert!(
             sources
                 .credentials
@@ -700,7 +682,7 @@ mod tests {
             account: Arc::new(|_profile: &str| Ok(Some(account("imap.example.com")))),
             ..sources
         };
-        let first = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        let first = Setup::load("work", &repo, None, &sources).unwrap();
         let reference = mail_api::message::MessageRef {
             folder: "INBOX".into(),
             uid_validity: 7,
@@ -708,7 +690,7 @@ mod tests {
         };
         let id = first.config.message_ids.encode(&reference);
         // Следующий процесс (`mail-mcp call`) с тем же хранилищем принимает тот же id.
-        let second = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        let second = Setup::load("work", &repo, None, &sources).unwrap();
         assert_eq!(
             second.config.message_ids.decode(&id),
             Some(reference.clone())
@@ -725,7 +707,7 @@ mod tests {
             .credentials
             .delete("work", SecretKind::MessageIdKey)
             .unwrap();
-        let third = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        let third = Setup::load("work", &repo, None, &sources).unwrap();
         assert_eq!(third.config.message_ids.decode(&id), None);
     }
 
@@ -736,7 +718,7 @@ mod tests {
         let mut profile = Profile::new(account("imap.yandex.ru"));
         profile.header_cache = true;
         repo.save("work", &profile).unwrap();
-        let setup = Setup::load("work", &[], &repo, None, &empty_sources()).unwrap();
+        let setup = Setup::load("work", &repo, None, &empty_sources()).unwrap();
         assert!(
             setup.warnings.iter().any(|w| w.contains("did not approve")),
             "{:?}",
@@ -770,7 +752,7 @@ mod tests {
                 count: None,
             })
             .unwrap();
-        let setup = Setup::load("work", &[], &repo, None, &empty_sources()).unwrap();
+        let setup = Setup::load("work", &repo, None, &empty_sources()).unwrap();
         assert!(
             setup.warnings.join("\n").contains("journal_retention_days"),
             "{:?}",
@@ -783,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn allow_path_flags_only_narrow_the_profile() {
+    fn only_approved_directories_of_the_profile_are_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo(dir.path());
         let allowed = dir.path().join("mail");
@@ -794,24 +776,13 @@ mod tests {
         let sources = empty_sources();
 
         // Linux и Windows: одобрения нет, каталоги профиля действуют.
-        let setup = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        let setup = Setup::load("work", &repo, None, &sources).unwrap();
         let allowed = canonical(&allowed);
         assert!(setup.config.allowed_dirs.contains(&allowed));
 
-        let sub = allowed.join("sub");
-        let setup = Setup::load("work", std::slice::from_ref(&sub), &repo, None, &sources).unwrap();
-        assert!(setup.config.allowed_dirs.contains(&sub));
-        assert!(!setup.config.allowed_dirs.contains(&allowed));
-
-        let outside = dir.path().to_path_buf();
-        let err = Setup::load("work", &[outside], &repo, None, &sources)
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("--allow-path"), "{err}");
-
         // macOS без одобрения: каталоги профиля не действуют, сервер предупреждает.
         let approvals = MemoryApprovals::default();
-        let setup = Setup::load("work", &[], &repo, Some(&approvals), &sources).unwrap();
+        let setup = Setup::load("work", &repo, Some(&approvals), &sources).unwrap();
         assert!(!setup.config.allowed_dirs.contains(&allowed));
         assert!(setup.warnings.join("\n").contains("not approved"));
 
@@ -819,8 +790,37 @@ mod tests {
             "work".into(),
             ProfileAccess::new(mcp_kit::AccessLevel::Read, vec![allowed.clone()]),
         );
-        let setup = Setup::load("work", &[], &repo, Some(&approvals), &sources).unwrap();
+        let setup = Setup::load("work", &repo, Some(&approvals), &sources).unwrap();
         assert!(setup.config.allowed_dirs.contains(&allowed));
+
+        // Одобрен только вложенный каталог: в файле шире — действует пересечение.
+        let sub = allowed.join("sub");
+        profile.allow_path = vec![sub.clone(), allowed.clone()];
+        repo.save("work", &profile).unwrap();
+        approvals.items.borrow_mut().insert(
+            "work".into(),
+            ProfileAccess::new(mcp_kit::AccessLevel::Read, vec![sub.clone()]),
+        );
+        let setup = Setup::load("work", &repo, Some(&approvals), &sources).unwrap();
+        assert!(setup.config.allowed_dirs.contains(&sub));
+        assert!(!setup.config.allowed_dirs.contains(&allowed));
+        assert!(setup.warnings.join("\n").contains("only"));
+    }
+
+    /// Относительный путь в файле не останавливает сервер: каталогов просто нет.
+    #[test]
+    fn invalid_directories_are_ignored_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(
+            repo.path(),
+            "[profiles.work]\nhost = \"h\"\nusername = \"u\"\nallow_path = [\"mail\"]\n",
+        )
+        .unwrap();
+        let setup = Setup::load("work", &repo, None, &empty_sources()).unwrap();
+        assert_eq!(setup.config.allowed_dirs, default_dirs());
+        assert!(setup.warnings.join("\n").contains("are invalid"));
     }
 
     #[test]

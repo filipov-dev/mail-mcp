@@ -1,9 +1,9 @@
 //! `mail-mcp connect` — регистрация сервера профиля в MCP-клиенте.
 //!
 //! В конфигурацию клиента попадает только `<абсолютный путь> serve --profile <имя>`: ни
-//! учётных данных, ни флагов доступа, ни настроек политики. Ящик, учётные данные и политика
-//! настраиваются отдельно в `mail-mcp ui`. Перед записью команда показывает, что меняется;
-//! чужие записи с тем же именем заменяются только после явного ответа в терминале.
+//! учётных данных, ни настроек. Профиль команда не создаёт и не меняет: всё настраивается в
+//! `mail-mcp ui`. Перед записью команда показывает, что меняется; чужие записи с тем же
+//! именем заменяются только после явного ответа в терминале.
 
 use std::path::PathBuf;
 
@@ -21,11 +21,12 @@ use crate::ui::{TerminalUi, Ui};
 
 const CONNECT_HELP: &str = "\
 The client config gets only the command `mail-mcp serve --profile <profile>`: no password, \
-token, access flags or policy settings. The server name is `mail` for the profile `default` \
-and `mail-<profile>` for others unless --name is given.
+token or settings. The server name is `mail` for the profile `default` and `mail-<profile>` \
+for others unless --name is given.
 
-Set up the mailbox, its credentials and the mail policy with `mail-mcp ui`; until then the \
-server starts, but no messages are visible to the agent.
+connect does not create or change the profile. The mailbox, its credentials, the mail policy \
+and all other settings change only in `mail-mcp ui`; until you set up the mailbox and the \
+policy there, the server starts, but no messages are visible to the agent.
 
 An existing entry with the same name that runs mail-mcp is replaced after confirmation (or \
 with --yes). An entry with the same name that runs another server is replaced only after an \
@@ -110,7 +111,8 @@ pub fn connect(env: &mut ConnectEnv<'_>, args: &ConnectArgs) -> anyhow::Result<(
     };
     if registered {
         env.ui.say(&format!(
-            "Done: {} now runs `{}` as MCP server `{}`. Restart the client to pick it up.",
+            "Done: {} now runs `{}` as MCP server `{}`. Restart the client to pick it up. The \
+             settings of the profile change only in `{EXE_STEM} ui`.",
             client.display_name(),
             spec.display(),
             spec.name
@@ -227,7 +229,7 @@ mod tests {
         let args = parse(&["claude-code", "--scope", "project"]);
         assert_eq!(args.profile, "default");
         assert_eq!(args.scope, Scope::Project);
-        // Ни флагов доступа, ни учётных данных.
+        // Ни настроек, ни учётных данных.
         for flag in ["--allow-write", "--allow-path", "--password", "--token"] {
             assert!(
                 Wrapper::try_parse_from(["connect", "codex", flag, "x"]).is_err(),
@@ -251,6 +253,37 @@ mod tests {
         let out = fixture.ui.text();
         assert!(out.contains("not set up yet"), "{out}");
         assert!(out.contains("Done: Codex"), "{out}");
+        assert!(out.contains("only in `mail-mcp ui`"), "{out}");
+    }
+
+    /// Своя запись с удалёнными флагами заменяется без вопроса о чужой записи; профиль не
+    /// меняется.
+    #[test]
+    fn replaces_an_old_entry_with_removed_options() {
+        let mut fixture = Fixture::new(&[]);
+        let home = fixture.codex_home();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            codex::config_path(&home),
+            format!(
+                "[mcp_servers.mail-work]\ncommand = \"{}\"\nargs = [\"serve\", \"--profile\", \
+                 \"work\", \"--log-level\", \"debug\"]\n",
+                TEST_EXE.replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(fixture.repo.path().parent().unwrap()).unwrap();
+        let profiles = "[profiles.work]\nhost = \"h\"\nusername = \"u\"\nlog_level = \"info\"\n";
+        fs::write(fixture.repo.path(), profiles).unwrap();
+        fixture
+            .connect(&parse(&["codex", "--profile", "work", "--yes"]))
+            .unwrap();
+        let text = fs::read_to_string(codex::config_path(&home)).unwrap();
+        assert!(
+            text.contains(r#"args = ["serve", "--profile", "work"]"#),
+            "{text}"
+        );
+        assert_eq!(fs::read_to_string(fixture.repo.path()).unwrap(), profiles);
     }
 
     #[test]

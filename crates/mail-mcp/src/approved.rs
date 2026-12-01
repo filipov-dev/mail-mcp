@@ -19,7 +19,9 @@ use mcp_kit::approval::policy::{
     Approvable, PolicyStore, load_policy_with as kit_load, platform_policy_store, read_policy,
     save_policy_with as kit_save,
 };
-use mcp_kit::approval::{ApprovalError, ApproveOutcome, Presence, platform_presence};
+use mcp_kit::approval::{
+    self, ApprovalError, ApprovalStore, ApproveOutcome, Presence, platform_presence,
+};
 use serde::{Deserialize, Serialize};
 
 /// Имя бинарника для служб системного хранилища (`mail-mcp.policy`, `mail-mcp.account`).
@@ -304,44 +306,45 @@ pub fn save_header_cache_with(
     )
 }
 
-/// Удаляет одобренные политику, настройки ящика и кэш профиля (при удалении профиля), а на
-/// macOS — и одобренные права (`mail-mcp.access`, каталоги `allow_path`).
-pub fn remove(profile: &str) -> anyhow::Result<()> {
-    let policy = platform_policy_store(BIN, POLICY_KIND).map_err(|err| anyhow!(err))?;
-    let account = platform_policy_store(BIN, ACCOUNT_KIND).map_err(|err| anyhow!(err))?;
-    let cache = platform_policy_store(BIN, CACHE_KIND).map_err(|err| anyhow!(err))?;
-    remove_with(&policy, &account, profile)?;
-    cache.remove(profile).map_err(|err| {
-        anyhow!("failed to remove the approved header cache setting of profile `{profile}`: {err}")
-    })?;
-    if let Some(access) = mcp_kit::approval::platform_store(BIN) {
-        access.remove(profile).map_err(|err| {
-            anyhow!("failed to remove the approved access of profile `{profile}`: {err}")
-        })?;
-    }
-    Ok(())
+/// Удаляет профиль вместе со всеми одобрениями: на macOS — прав (`mail-mcp.access`, каталоги
+/// `allow_path`), везде — политики, настроек ящика и кэша. Одобрения удаляются первыми,
+/// даже если их нет: иначе новый профиль с тем же именем получил бы их без запроса. Если
+/// какое-то удалить не удалось, `remove` (секреты и настройки профиля) не вызывается.
+pub fn forget<T>(profile: &str, remove: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let policy = platform_policy_store(BIN, POLICY_KIND)?;
+    let account = platform_policy_store(BIN, ACCOUNT_KIND)?;
+    let cache = platform_policy_store(BIN, CACHE_KIND)?;
+    forget_with(
+        approval::platform_store(BIN).as_deref(),
+        &[&policy, &account, &cache],
+        profile,
+        remove,
+    )
 }
 
-/// [`remove`] для явных хранилищ политики и ящика. Отсутствие записей — не ошибка.
-pub fn remove_with(
-    policy: &dyn PolicyStore,
-    account: &dyn PolicyStore,
+/// [`forget`] с явными хранилищами прав (`None` — платформа без их одобрения) и значений.
+pub fn forget_with<T>(
+    access: Option<&dyn ApprovalStore>,
+    values: &[&dyn PolicyStore],
     profile: &str,
-) -> anyhow::Result<()> {
+    remove: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     mail_api::credentials::validate_profile_name(profile)?;
-    policy.remove(profile).map_err(|err| {
-        anyhow!("failed to remove the approved policy of profile `{profile}`: {err}")
-    })?;
-    account.remove(profile).map_err(|err| {
-        anyhow!("failed to remove the approved mailbox settings of profile `{profile}`: {err}")
-    })?;
-    Ok(())
+    approval::forget_with(access, profile, || {
+        for store in values {
+            store.remove(profile)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .with_context(|| format!("failed to remove the approvals of profile `{profile}`"))?;
+    remove()
 }
 
 #[cfg(test)]
 mod tests {
     use mail_mcp_core::policy::{Condition, Field, Op, Rule};
-    use mcp_kit::approval::testing::{FakePresence, MemoryPolicyStore};
+    use mcp_kit::ProfileAccess;
+    use mcp_kit::approval::testing::{FakePresence, MemoryPolicyStore, MemoryStore};
 
     use super::*;
 
@@ -644,18 +647,32 @@ mod tests {
     }
 
     #[test]
-    fn remove_deletes_both_values() {
+    fn forget_removes_every_approval_of_the_profile_first() {
+        let access = MemoryStore::default();
         let policy = MemoryPolicyStore::default();
         let accounts = MemoryPolicyStore::default();
+        access.save("work", &ProfileAccess::read_only()).unwrap();
+        access.save("home", &ProfileAccess::read_only()).unwrap();
         save_policy_with(&policy, None, "work", &all()).unwrap();
         save_policy_with(&policy, None, "home", &all()).unwrap();
         save_account_with(&accounts, None, "work", &account("imap.example.com")).unwrap();
-        remove_with(&policy, &accounts, "work").unwrap();
-        assert_eq!(load_policy_with(&policy, "work").value, Policy::default());
+        let forget = |profile: &str| {
+            forget_with(Some(&access), &[&policy, &accounts], profile, || {
+                // К удалению секретов и настроек одобрений уже нет.
+                assert_eq!(access.load("work").unwrap(), None);
+                assert_eq!(load_policy_with(&policy, "work").value, Policy::default());
+                assert_eq!(load_account_with(&accounts, "work").unwrap(), None);
+                Ok(())
+            })
+        };
+        forget("work").unwrap();
+        assert!(access.load("home").unwrap().is_some());
         assert_eq!(load_policy_with(&policy, "home").value, all());
-        assert_eq!(load_account_with(&accounts, "work").unwrap(), None);
         // Повторное удаление — не ошибка.
-        remove_with(&policy, &accounts, "work").unwrap();
-        assert!(remove_with(&policy, &accounts, "../x").is_err());
+        forget("work").unwrap();
+        assert!(forget("../x").is_err());
+        // Платформа без одобрения прав: значения удаляются так же.
+        forget_with(None, &[&policy], "home", || Ok(())).unwrap();
+        assert_eq!(load_policy_with(&policy, "home").value, Policy::default());
     }
 }

@@ -2,6 +2,7 @@
 
 use mail_api::account::AuthMethod;
 use mail_mcp_core::policy::{Condition, Field, Mode, regex_error};
+use mcp_kit::registrations::{self, Finding};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
@@ -17,6 +18,7 @@ use super::rules::{
     self, CondRow, View, condition_summary, field_hint, field_title, flag_title, flag_value,
     op_title, rule_summary,
 };
+use crate::cli::serve::DEFAULT_LOG_LEVEL;
 
 pub fn draw(frame: &mut Frame<'_>, app: &App) {
     let [header, body, hints, footer] = Layout::vertical([
@@ -110,7 +112,7 @@ fn key_hints(app: &App) -> &'static str {
             "↑↓ · t tool · f sender · x clear · g refresh · r retention · p prune · c cache on/off \
              · e erase cache · ← back"
         }
-        (None, Focus::Details, Tab::Clients) => "← profiles",
+        (None, Focus::Details, Tab::Clients) => "↑↓ entry · f repair the entry · ← profiles",
     }
 }
 
@@ -249,6 +251,12 @@ fn draw_mailbox(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
                 Span::from("not approved on this Mac").yellow()
             } else {
                 Span::from("saved").green()
+            }],
+            Row::LogLevel => vec![match detail.log_level() {
+                Some(level) => Span::from(level.to_owned()),
+                None => {
+                    Span::from(format!("default: RUST_LOG, otherwise {DEFAULT_LOG_LEVEL}")).dim()
+                }
             }],
             Row::Check => match &form.check {
                 None => vec![Span::from("not checked").dim()],
@@ -627,37 +635,61 @@ fn draw_journal(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
 }
 
 fn draw_clients(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
-    let registrations: Vec<_> = app
-        .registrations
-        .registrations
-        .iter()
-        .filter(|r| r.serve.profile == detail.name)
-        .collect();
+    let entries = app.client_entries();
+    let selected = app.client_selected.min(entries.len().saturating_sub(1));
     let mut lines: Vec<Line<'_>> = Vec::new();
-    if registrations.is_empty() {
+    if let Some(message) = &app.client_message {
+        lines.push(Line::from(format!(" {message}")).bold());
+        lines.push(Line::from(""));
+    }
+    if entries.is_empty() {
         lines.push(Line::from(format!(
-            " Not registered in Claude Code or Codex. Register: {BIN} connect --profile {}",
+            " Not registered in Claude Code or Codex. Register: {BIN} connect \
+             claude-code --profile {} (or codex)",
             detail.name
         )));
     }
-    for r in registrations {
-        lines.push(Line::from(vec![
-            Span::from(format!(" {} ", r.client.display_name())).bold(),
+    for (index, entry) in entries.iter().enumerate() {
+        let r = &entry.registration;
+        let mut head = vec![
+            Span::from(format!(" {} ", r.client.display_name()))
+                .bold()
+                .style(row_style(app, index == selected)),
             Span::from(format!("`{}` ({})", r.name, r.scope)),
-            if r.enabled {
-                Span::from("")
-            } else {
-                Span::from("  disabled").yellow()
-            },
-        ]));
+        ];
+        if r.serve.profile != detail.name {
+            head.push(
+                Span::from(format!("  profile `{}` does not exist", r.serve.profile)).yellow(),
+            );
+        }
+        if !r.enabled {
+            head.push(Span::from("  disabled").yellow());
+        }
+        lines.push(Line::from(head));
+        // Тот же вывод, что сделает `serve` при запуске этой записи.
+        let findings = registrations::check(r);
+        for finding in &findings {
+            let line = Line::from(format!("   {finding}"));
+            lines.push(match finding {
+                Finding::RemovedFlags(_) | Finding::UnknownArgs(_) => line.red(),
+                Finding::NotServe => line.dim(),
+            });
+        }
+        match &entry.repair {
+            Err(manual) if !findings.is_empty() => {
+                lines.push(Line::from(format!("   By hand only: {manual}")).yellow());
+            }
+            _ => {}
+        }
     }
-    for problem in &app.registrations.problems {
+    for problem in &app.clients.problems {
         lines.push(Line::from(format!(" ! {problem}")).yellow());
     }
     lines.push(Line::from(""));
     lines.push(
         Line::from(format!(
-            " `{BIN} connect` adds or changes registrations; they carry no passwords and no rules."
+            " A registration runs only `{BIN} serve --profile <name>`: all settings are in the \
+             profile. `{BIN} connect` adds registrations, f repairs the selected one."
         ))
         .dim(),
     );
@@ -690,7 +722,11 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 fn draw_confirm(frame: &mut Frame<'_>, lines: &[String]) {
     let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(20) as u16 + 4;
-    let popup = centered(frame.area(), width.max(30), lines.len() as u16 + 2);
+    let width = width.clamp(30, frame.area().width.saturating_sub(2).max(30));
+    // Высота с запасом на перенос длинных строк: вопрос «y/n» — в последней.
+    let inner = usize::from(width - 2);
+    let height: usize = lines.iter().map(|l| l.chars().count() / inner + 1).sum();
+    let popup = centered(frame.area(), width, height as u16 + 2);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(
@@ -986,7 +1022,41 @@ mod tests {
         );
         app.prompt = None;
         app.tab = Tab::Clients;
-        assert!(render(&app).contains("mail-mcp connect --profile work"));
+        assert!(render(&app).contains("mail-mcp connect claude-code --profile work"));
+
+        // Прежняя запись: то же, что скажет `serve`, и как исправить вручную.
+        let json = r#"{"mcpServers": {"mail": {"command": "mail-mcp",
+            "args": ["serve", "--profile", "gone", "--log-level", "debug"]}}}"#;
+        app.clients.entries = registrations::claude_json(json, &crate::clients::IDENTITY)
+            .unwrap()
+            .into_iter()
+            .map(|registration| crate::tui::backend::ClientEntry {
+                registration,
+                repair: Err("edit the config".into()),
+            })
+            .collect();
+        app.client_message = Some("Claude Code now runs something".into());
+        let screen = render(&app);
+        for text in [
+            "profile `gone` does not exist",
+            "runs without its tools",
+            "`--log-level debug`",
+            "By hand only: edit the config",
+            "Claude Code now runs something",
+        ] {
+            assert!(screen.contains(text), "{text}: {screen}");
+        }
+    }
+
+    /// Вопрос «y/n» виден, даже если строки длиннее экрана.
+    #[test]
+    fn long_confirmations_keep_the_question_visible() {
+        let mut app = app();
+        app.prompt = Some(Prompt::Confirm {
+            lines: vec!["word ".repeat(60), "(y/n)".into()],
+            action: crate::tui::app::ConfirmAction::DiscardAndQuit,
+        });
+        assert!(render(&app).contains("(y/n)"));
     }
 
     #[test]

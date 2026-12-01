@@ -7,10 +7,10 @@ use mail_api::credentials::{SecretKind, validate_profile_name};
 use mail_api::message::MessageHeaders;
 use mail_mcp_core::journal::JournalFilter;
 use mail_mcp_core::policy::{Policy, Rule};
-use mcp_kit::registrations::Found;
+use mcp_kit::registrations::{self, Registration};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::backend::ProfileData;
+use super::backend::{ClientEntry, Clients, ProfileData};
 use super::input::{InputOutcome, SecretText, TextInput};
 use super::journal::JournalView;
 use super::mailbox::{MailboxForm, Row};
@@ -19,6 +19,7 @@ use super::preview::{self, DEFAULT_FOLDER, Preview, PreviewData};
 use super::rules::{self, PolicyEditor, TextTarget, View};
 use super::transfer::{self, ImportView};
 use crate::approved::Saved;
+use crate::cli::serve::check_log_filter;
 use crate::profiles::{MAX_JOURNAL_RETENTION_DAYS, Profile};
 
 /// Вкладки правой панели.
@@ -117,6 +118,11 @@ impl Detail {
         self.file.as_ref().map(|p| p.journal_retention_days)
     }
 
+    /// Уровень логов профиля; `None` — по умолчанию.
+    pub fn log_level(&self) -> Option<&str> {
+        self.file.as_ref().and_then(|p| p.log_level.as_deref())
+    }
+
     /// Работает ли кэш заголовков писем профиля: включён в `profiles.toml` и одобрен.
     pub fn header_cache(&self) -> Option<bool> {
         self.file
@@ -145,6 +151,7 @@ pub enum InputPurpose {
     PreviewFolder,
     /// Каталог для вложений: `None` — новый.
     Dir(Option<usize>),
+    LogLevel,
     /// Файл для экспорта правил.
     ExportRules,
     /// Файл для импорта правил.
@@ -164,6 +171,7 @@ pub enum ConfirmAction {
         days: u32,
     },
     EraseHeaderCache(String),
+    RepairRegistration(Box<Registration>),
     /// Перейти к профилю с этим номером, отбросив черновики.
     DiscardAndSelect(usize),
     DiscardAndQuit,
@@ -253,6 +261,13 @@ pub enum Command {
         profile: String,
         dirs: Vec<PathBuf>,
     },
+    /// Уровень логов в `profiles.toml`; `None` — по умолчанию.
+    SaveLogLevel {
+        profile: String,
+        level: Option<String>,
+    },
+    /// Записать в MCP-клиент регистрацию без удалённых параметров.
+    RepairRegistration(Box<Registration>),
     /// Заголовки последних писем папки для предпросмотра (и тексты писем, которые нужны
     /// правилам с условием на текст из `policy` — черновика на момент загрузки).
     Preview {
@@ -301,7 +316,8 @@ pub fn busy_message(command: &Command) -> String {
         Command::Reload | Command::LoadProfile(_) | Command::LoadJournal { .. } => {
             "loading…".into()
         }
-        Command::SaveRetention { .. } => "saving…".into(),
+        Command::SaveRetention { .. } | Command::SaveLogLevel { .. } => "saving…".into(),
+        Command::RepairRegistration(_) => "registering again…".into(),
         Command::SaveDirs { .. } => {
             "saving the directories… (new ones ask for Touch ID or your password)".into()
         }
@@ -332,7 +348,11 @@ pub struct App {
     pub tab: Tab,
     pub focus: Focus,
     pub detail: Option<Detail>,
-    pub registrations: Found,
+    pub clients: Clients,
+    pub client_selected: usize,
+    /// Чем кончилось исправление регистрации. На вкладке, а не в строке состояния: текст
+    /// длинный.
+    pub client_message: Option<String>,
     pub prompt: Option<Prompt>,
     pub status: String,
 }
@@ -352,7 +372,9 @@ impl App {
             tab: Tab::Mailbox,
             focus: Focus::Profiles,
             detail: None,
-            registrations: Found::default(),
+            clients: Clients::default(),
+            client_selected: 0,
+            client_message: None,
             prompt: None,
             status: "↑↓ profile · → open · n new profile · q quit".into(),
         }
@@ -484,6 +506,26 @@ impl App {
         }
     }
 
+    pub fn log_level_saved(&mut self, name: &str, level: Option<String>) {
+        if let Some(file) = self.detail_mut(name).and_then(|d| d.file.as_mut()) {
+            file.log_level = level;
+        }
+    }
+
+    /// Записи для вкладки Clients: этого профиля и те, чьего профиля нет в списке (иначе их
+    /// не исправить ни на одном экране).
+    pub fn client_entries(&self) -> Vec<&ClientEntry> {
+        let current = self.current_name();
+        self.clients
+            .entries
+            .iter()
+            .filter(|entry| {
+                let profile = entry.registration.serve.profile.as_str();
+                Some(profile) == current || !self.profiles.iter().any(|p| p.name == profile)
+            })
+            .collect()
+    }
+
     pub fn retention_saved(&mut self, name: &str, days: u32) {
         if let Some(file) = self.detail_mut(name).and_then(|d| d.file.as_mut()) {
             file.journal_retention_days = days;
@@ -610,8 +652,9 @@ impl App {
                     self.confirm(
                         vec![
                             format!("Delete profile `{name}`?"),
-                            "Its app password, OAuth tokens, approved mailbox settings, rules \
-                             and header cache are deleted too. The journal is kept."
+                            "Its approvals (mailbox, rules, directories, header cache), all its"
+                                .into(),
+                            "secrets and the header cache are deleted too. The journal is kept."
                                 .into(),
                             "(y/n)".into(),
                         ],
@@ -659,8 +702,61 @@ impl App {
             Tab::Mailbox => self.mailbox_key(key),
             Tab::Rules => self.rules_key(key),
             Tab::Journal => self.journal_key(key),
-            Tab::Clients => Command::None,
+            Tab::Clients => self.clients_key(key),
         }
+    }
+
+    fn clients_key(&mut self, key: KeyEvent) -> Command {
+        let entries = self.client_entries();
+        let last = entries.len().saturating_sub(1);
+        let selected = self.client_selected.min(last);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.client_selected = selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.client_selected = (selected + 1).min(last),
+            KeyCode::Char('f') => {
+                let entry = entries.get(selected).map(|entry| (*entry).clone());
+                self.repair_client(entry);
+            }
+            _ => {}
+        }
+        Command::None
+    }
+
+    fn repair_client(&mut self, entry: Option<ClientEntry>) {
+        let Some(ClientEntry {
+            registration,
+            repair,
+        }) = entry
+        else {
+            return;
+        };
+        if registrations::check(&registration).is_empty() {
+            self.set_status("nothing to repair");
+            return;
+        }
+        let Ok(command) = repair else {
+            self.set_status("this entry can be changed only by hand, as described above");
+            return;
+        };
+        let mut lines = vec![
+            format!(
+                "Register `{}` in {} again? It will run:",
+                registration.name,
+                registration.client.display_name()
+            ),
+            command,
+        ];
+        if !registration.serve.removed.is_empty() {
+            lines.push(format!(
+                "These options are removed, not moved to the profile: {}",
+                mcp_kit::removed::describe(&registration.serve.removed)
+            ));
+        }
+        lines.push("(y/n)".into());
+        self.confirm(
+            lines,
+            ConfirmAction::RepairRegistration(Box::new(registration)),
+        );
     }
 
     /// Профиль есть в `profiles.toml` (иначе учётные данные и правила некуда привязать).
@@ -744,12 +840,25 @@ impl App {
                 self.input(InputPurpose::Dir(None), input);
             }
             Row::SaveDirs => return self.save_dirs(),
+            Row::LogLevel => {
+                if self.require_saved().is_some() {
+                    let current = self
+                        .detail
+                        .as_ref()
+                        .and_then(Detail::log_level)
+                        .unwrap_or_default();
+                    let input = TextInput::new("log level or filter (empty: the default)", current);
+                    self.input(InputPurpose::LogLevel, input);
+                }
+            }
             Row::RemoveCredentials => {
                 if let Some(name) = self.require_saved() {
                     self.confirm(
                         vec![
-                            format!("Remove the app password and OAuth tokens of `{name}`"),
-                            "from the system keychain? (y/n)".into(),
+                            format!("Remove all secrets of `{name}` from the system keychain:"),
+                            "the app password, OAuth tokens and client secret, and the keys of"
+                                .into(),
+                            "the header cache and message ids? (y/n)".into(),
                         ],
                         ConfirmAction::RemoveCredentials(name),
                     );
@@ -767,11 +876,8 @@ impl App {
         let Some(form) = self.detail.as_ref().map(|d| &d.mailbox) else {
             return Command::None;
         };
-        if !form.dirs_dirty() && form.dirs_note.is_none() {
-            self.set_status("nothing to save");
-            return Command::None;
-        }
-        // Неодобренные каталоги сохраняются и без правок: так их одобряют.
+        // И без правок: так одобряют каталоги из файла и отзывают прежнее, более широкое
+        // одобрение (оно становится равно сохранённым каталогам).
         Command::SaveDirs {
             profile,
             dirs: form.dirs.clone(),
@@ -1180,6 +1286,7 @@ impl App {
                 };
             }
             InputPurpose::Retention => return self.submit_retention(input.value()),
+            InputPurpose::LogLevel => return self.submit_log_level(input.value()),
             InputPurpose::Dir(index) => {
                 if let Some(detail) = self.detail.as_mut()
                     && let Err(err) = detail.mailbox.set_dir(index, input.value())
@@ -1225,6 +1332,7 @@ impl App {
             InputPurpose::NewProfile
             | InputPurpose::Secret(_)
             | InputPurpose::Retention
+            | InputPurpose::LogLevel
             | InputPurpose::PreviewFolder
             | InputPurpose::ExportRules
             | InputPurpose::ImportRules
@@ -1247,6 +1355,21 @@ impl App {
                 ));
                 Command::None
             }
+        }
+    }
+
+    fn submit_log_level(&mut self, text: &str) -> Command {
+        let Some(profile) = self.require_saved() else {
+            return Command::None;
+        };
+        let level = Some(text.trim()).filter(|level| !level.is_empty());
+        if let Some(Err(err)) = level.map(check_log_filter) {
+            self.set_status(format!("not saved: {err}"));
+            return Command::None;
+        }
+        Command::SaveLogLevel {
+            profile,
+            level: level.map(str::to_owned),
         }
     }
 
@@ -1285,6 +1408,9 @@ impl App {
                 Command::PruneJournal { profile, days }
             }
             ConfirmAction::EraseHeaderCache(profile) => Command::EraseHeaderCache(profile),
+            ConfirmAction::RepairRegistration(registration) => {
+                Command::RepairRegistration(registration)
+            }
             ConfirmAction::Rules(confirm) => {
                 if let Some(detail) = self.detail.as_mut() {
                     let status = detail.policy.confirm(confirm);
@@ -1684,8 +1810,11 @@ pub(crate) mod tests {
             .iter()
             .position(|r| *r == Row::SaveDirs)
             .unwrap();
-        assert_eq!(app.handle_key(key(KeyCode::Enter)), Command::None);
-        assert_eq!(app.status, "nothing to save");
+        // И без правок: так отзывается прежнее, более широкое одобрение.
+        let Command::SaveDirs { dirs, .. } = app.handle_key(key(KeyCode::Enter)) else {
+            panic!("{}", app.status);
+        };
+        assert!(dirs.is_empty());
         app.handle_key(key(KeyCode::Up)); // AddDir
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(type_text(&mut app, "relative"), Command::None);

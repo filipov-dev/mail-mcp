@@ -2,9 +2,9 @@
 //! ([`mail_api::credentials`]).
 //!
 //! Один профиль — один почтовый ящик. В файле профилей нет паролей и токенов: только
-//! настройки ящика ([`AccountConfig`]), каталоги для сохранения вложений и срок хранения
-//! журнала выдачи. Профили и их секреты меняет только TUI (`mail-mcp ui`); команд CLI для
-//! этого нет.
+//! настройки ящика ([`AccountConfig`]), каталоги для сохранения вложений, срок хранения
+//! журнала выдачи, кэш заголовков и уровень логов. Профили и их секреты меняет только TUI
+//! (`mail-mcp ui`); команд CLI для этого нет.
 //!
 //! Формат файла:
 //!
@@ -18,6 +18,7 @@
 //! allow_path = ["/Users/me/Downloads/mail"]
 //! journal_retention_days = 90
 //! header_cache = true
+//! log_level = "info"
 //! ```
 
 use std::collections::BTreeMap;
@@ -65,7 +66,7 @@ pub struct Profile {
     #[serde(flatten)]
     pub account: AccountConfig,
     /// Каталоги, куда инструментам можно сохранять вложения, кроме рабочего и временного.
-    /// Абсолютные пути. Флаг `serve --allow-path` их только сужает.
+    /// Абсолютные пути.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_path: Vec<PathBuf>,
     /// Сколько дней хранить записи журнала выдачи писем агенту.
@@ -74,6 +75,10 @@ pub struct Profile {
     /// в кэше и заголовки писем, скрытых правилами.
     #[serde(skip_serializing_if = "is_false")]
     pub header_cache: bool,
+    /// Уровень или фильтр логов (`info`, `mail_mcp=debug`); без него — `RUST_LOG`, иначе
+    /// значение по умолчанию ([`crate::cli::serve::init_logging`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -95,6 +100,8 @@ struct RawProfile {
     journal_retention_days: u32,
     #[serde(default)]
     header_cache: bool,
+    #[serde(default)]
+    log_level: Option<String>,
     #[serde(flatten)]
     unknown: BTreeMap<String, toml::Value>,
 }
@@ -120,6 +127,7 @@ impl TryFrom<RawProfile> for Profile {
             allow_path: raw.allow_path,
             journal_retention_days: raw.journal_retention_days,
             header_cache: raw.header_cache,
+            log_level: raw.log_level,
         })
     }
 }
@@ -132,6 +140,7 @@ impl Profile {
             allow_path: Vec::new(),
             journal_retention_days: DEFAULT_JOURNAL_RETENTION_DAYS,
             header_cache: false,
+            log_level: None,
         }
     }
 
@@ -139,8 +148,8 @@ impl Profile {
     ///
     /// Сервер только читает почту, поэтому уровень всегда [`AccessLevel::Read`]: уровней
     /// записи и удаления у него нет. Сверх чтения есть только каталоги `allow_path`
-    /// (сохранение вложений); через [`ProfileAccess`] их сужает `serve --allow-path`
-    /// ([`mcp_kit::narrow`]) и на macOS сверяет одобрение владельца ([`mcp_kit::approval`]).
+    /// (сохранение вложений): на macOS действуют только одобренные владельцем
+    /// ([`mcp_kit::approval`]).
     pub fn access(&self) -> ProfileAccess {
         ProfileAccess::new(AccessLevel::Read, self.allow_path.clone())
     }
@@ -222,6 +231,9 @@ impl Profile {
                 "journal retention must be 1-{MAX_JOURNAL_RETENTION_DAYS} days, got {}",
                 self.journal_retention_days
             );
+        }
+        if let Some(filter) = &self.log_level {
+            crate::cli::serve::check_log_filter(filter)?;
         }
         Ok(())
     }
@@ -366,32 +378,21 @@ impl ProfileRepo {
         self.write(&document)
     }
 
-    /// Удаляет профиль, все его секреты и одобренные значения (политику и настройки ящика
-    /// в системном хранилище, [`crate::approved::remove`]). Возвращает `true`, если профиль
-    /// был в файле.
+    /// Удаляет профиль: сначала все одобрения ([`crate::approved::forget`]), затем секреты,
+    /// кэш заголовков писем и запись в файле. Возвращает `true`, если профиль был в файле.
     ///
-    /// Сначала удаляются секреты и одобренные значения: если хранилище недоступно, профиль
-    /// остаётся в файле и удаление можно повторить, а не теряется вместе с памятью о
-    /// секретах. Они удаляются, даже если профиля в файле нет (остатки прошлых профилей).
-    /// Кэш заголовков писем удаляется вместе с профилем. Журнал выдачи не удаляется: это
-    /// история того, что видел агент.
+    /// Если одобрение удалить не удалось, секреты и профиль остаются; если не удалось
+    /// удалить секреты, остаётся профиль: удаление можно повторить. Всё удаляется, даже если
+    /// профиля в файле уже нет. Журнал выдачи остаётся: это история того, что видел агент.
     pub fn remove(&self, name: &str, store: &dyn CredentialStore) -> anyhow::Result<bool> {
-        self.remove_with(name, store, crate::approved::remove)
+        crate::approved::forget(name, || self.erase(name, store))
     }
 
-    /// [`ProfileRepo::remove`] с явным удалением одобренных значений (тесты не трогают
-    /// системное хранилище).
-    pub fn remove_with(
-        &self,
-        name: &str,
-        store: &dyn CredentialStore,
-        remove_approved: impl FnOnce(&str) -> anyhow::Result<()>,
-    ) -> anyhow::Result<bool> {
-        validate_profile_name(name)?;
+    /// Секреты, кэш заголовков и запись в файле; одобрения к этому моменту уже удалены.
+    fn erase(&self, name: &str, store: &dyn CredentialStore) -> anyhow::Result<bool> {
         store
             .delete_all(name)
             .with_context(|| format!("failed to delete the secrets of profile `{name}`"))?;
-        remove_approved(name)?;
         crate::cache::erase(&self.cache_path(name)?)
             .with_context(|| format!("failed to delete the header cache of profile `{name}`"))?;
         let mut document = self.read()?;
@@ -457,8 +458,12 @@ pub fn data_dir() -> anyhow::Result<PathBuf> {
 mod tests {
     use mail_api::account::{IMAPS_PORT, Provider};
     use mail_api::credentials::{MemoryCredentialStore, SecretKind};
+    use mcp_kit::approval::ApprovalStore as _;
+    use mcp_kit::approval::policy::PolicyStore;
+    use mcp_kit::approval::testing::{MemoryPolicyStore, MemoryStore};
 
     use super::*;
+    use crate::approved;
 
     fn repo(dir: &Path) -> ProfileRepo {
         ProfileRepo::new(dir.join("config"), dir.join("data"))
@@ -479,6 +484,44 @@ mod tests {
 
     fn absolute(dir: &Path, name: &str) -> PathBuf {
         dir.join(name)
+    }
+
+    /// Одобрения профиля в памяти: права и одно значение (политика).
+    #[derive(Default)]
+    struct Approvals {
+        access: MemoryStore,
+        policy: MemoryPolicyStore,
+    }
+
+    impl Approvals {
+        fn of(name: &str) -> Self {
+            let approvals = Self::default();
+            approvals
+                .access
+                .save(
+                    name,
+                    &ProfileAccess::new(AccessLevel::Read, vec!["/".into()]),
+                )
+                .unwrap();
+            approvals.policy.save(name, "{}").unwrap();
+            approvals
+        }
+
+        fn is_empty(&self) -> bool {
+            self.access.items.borrow().is_empty() && self.policy.items.borrow().is_empty()
+        }
+
+        /// [`ProfileRepo::remove`] с этими одобрениями.
+        fn remove(
+            &self,
+            repo: &ProfileRepo,
+            name: &str,
+            store: &MemoryCredentialStore,
+        ) -> anyhow::Result<bool> {
+            approved::forget_with(Some(&self.access), &[&self.policy], name, || {
+                repo.erase(name, store)
+            })
+        }
     }
 
     #[test]
@@ -561,6 +604,8 @@ mod tests {
         assert_eq!(work.account.port, IMAPS_PORT);
         assert_eq!(work.account.auth, AuthMethod::AppPassword);
         assert!(work.allow_path.is_empty());
+        assert!(!work.header_cache);
+        assert_eq!(work.log_level, None);
         assert_eq!(work.journal_retention_days, DEFAULT_JOURNAL_RETENTION_DAYS);
         assert_eq!(work.access(), ProfileAccess::read_only());
     }
@@ -716,6 +761,13 @@ mod tests {
                     ..Profile::new(account())
                 },
             ),
+            (
+                "log_level",
+                Profile {
+                    log_level: Some("=[".into()),
+                    ..Profile::new(account())
+                },
+            ),
         ];
         let repo = repo(dir.path());
         for (expected, profile) in cases {
@@ -781,7 +833,10 @@ mod tests {
         for bad in ["", "a b", "../x", "a.b", "-x"] {
             assert!(repo.save(bad, &Profile::new(account())).is_err(), "{bad}");
             assert!(repo.get(bad).is_err(), "{bad}");
-            assert!(repo.remove_with(bad, &store, |_| Ok(())).is_err(), "{bad}");
+            assert!(
+                Approvals::default().remove(&repo, bad, &store).is_err(),
+                "{bad}"
+            );
             assert!(repo.journal_path(bad).is_err(), "{bad}");
         }
     }
@@ -798,15 +853,9 @@ mod tests {
         }
         store.set("home", SecretKind::AppPassword, "keep").unwrap();
 
-        let mut approved_removed = Vec::new();
-        assert!(
-            repo.remove_with("work", &store, |name| {
-                approved_removed.push(name.to_owned());
-                Ok(())
-            })
-            .unwrap()
-        );
-        assert_eq!(approved_removed, ["work"]);
+        let approvals = Approvals::of("work");
+        assert!(approvals.remove(&repo, "work", &store).unwrap());
+        assert!(approvals.is_empty());
         assert_eq!(repo.get("work").unwrap(), None);
         for kind in SecretKind::ALL {
             assert!(store.get("work", kind).unwrap().is_none(), "{kind:?}");
@@ -819,11 +868,13 @@ mod tests {
                 .is_some()
         );
 
-        // Повторное удаление и остатки секретов без профиля.
+        // Профиля в файле уже нет: остатки секретов и одобрений всё равно удаляются.
         store
             .set("work", SecretKind::AppPassword, "orphan")
             .unwrap();
-        assert!(!repo.remove_with("work", &store, |_| Ok(())).unwrap());
+        let approvals = Approvals::of("work");
+        assert!(!approvals.remove(&repo, "work", &store).unwrap());
+        assert!(approvals.is_empty());
         assert!(
             store
                 .get("work", SecretKind::AppPassword)
@@ -833,16 +884,31 @@ mod tests {
     }
 
     #[test]
-    fn failed_removal_of_approved_values_keeps_the_profile() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = repo(dir.path());
-        let store = MemoryCredentialStore::default();
-        repo.save("work", &Profile::new(account())).unwrap();
-        let err = repo
-            .remove_with("work", &store, |_| anyhow::bail!("keychain is locked"))
-            .unwrap_err();
-        assert!(err.to_string().contains("locked"), "{err}");
-        assert!(repo.get("work").unwrap().is_some());
+    fn failed_removal_of_approvals_keeps_the_profile_and_its_secrets() {
+        for broken_access in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = repo(dir.path());
+            let store = MemoryCredentialStore::default();
+            repo.save("work", &Profile::new(account())).unwrap();
+            for kind in SecretKind::ALL {
+                store.set("work", kind, "secret").unwrap();
+            }
+            let mut approvals = Approvals::of("work");
+            approvals.access.broken = broken_access;
+            approvals.policy.broken = !broken_access;
+            let err = approvals.remove(&repo, "work", &store).unwrap_err();
+            assert!(format!("{err:#}").contains("locked"), "{err:#}");
+            assert!(repo.get("work").unwrap().is_some());
+            for kind in SecretKind::ALL {
+                assert!(store.get("work", kind).unwrap().is_some(), "{kind:?}");
+            }
+            // Хранилище снова доступно: повторное удаление доходит до конца.
+            approvals.access.broken = false;
+            approvals.policy.broken = false;
+            assert!(approvals.remove(&repo, "work", &store).unwrap());
+            assert!(approvals.is_empty());
+            assert_eq!(repo.get("work").unwrap(), None);
+        }
     }
 
     #[test]
@@ -894,7 +960,20 @@ mod tests {
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
         std::fs::write(&cache, b"cache").unwrap();
         let store = MemoryCredentialStore::default();
-        assert!(repo.remove_with("work", &store, |_| Ok(())).unwrap());
+        assert!(Approvals::default().remove(&repo, "work", &store).unwrap());
         assert!(!cache.exists());
+    }
+
+    #[test]
+    fn log_level_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let mut profile = Profile::new(account());
+        repo.save("work", &profile).unwrap();
+        let text = fs::read_to_string(repo.path()).unwrap();
+        assert!(!text.contains("log_level"), "{text}");
+        profile.log_level = Some("mail_mcp=debug".into());
+        repo.save("work", &profile).unwrap();
+        assert_eq!(repo.load("work").unwrap(), profile);
     }
 }

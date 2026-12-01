@@ -123,14 +123,7 @@ pub fn register(
 ) -> anyhow::Result<bool> {
     let name = spec.name.as_str();
     let path = config_path(codex_home);
-    let original = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
-    };
-    let mut doc: DocumentMut = original
-        .parse()
-        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let (original, mut doc) = read_config(&path)?;
     let previous = apply_entry(&mut doc, spec)?;
 
     let mut message = format!(
@@ -175,9 +168,58 @@ pub fn register(
         fs::create_dir_all(codex_home)
             .with_context(|| format!("failed to create {}", codex_home.display()))?;
     }
-    // Запись по исходному пути (а не через rename), чтобы не сломать symlink на dotfiles.
-    fs::write(&path, updated).with_context(|| format!("failed to write {}", path.display()))?;
+    write_config(&path, &updated)?;
     Ok(true)
+}
+
+/// Меняет команду и аргументы своей записи `spec.name`; остальное в ней (окружение,
+/// таймауты) и в файле остаётся. Записи нет или она уже не `mail-mcp` — ошибка.
+pub fn repair(codex_home: &Path, spec: &ServerSpec) -> anyhow::Result<()> {
+    let path = config_path(codex_home);
+    let (_, mut doc) = read_config(&path)?;
+    let entry = doc
+        .get_mut("mcp_servers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|servers| servers.get_mut(&spec.name))
+        .and_then(Item::as_table_like_mut)
+        .filter(|entry| {
+            entry
+                .get("command")
+                .and_then(Item::as_str)
+                .is_some_and(is_own_command)
+        })
+        .with_context(|| format!("`{}` does not run mail-mcp any more", spec.name))?;
+    let args: Array = spec.args.iter().map(String::as_str).collect();
+    for (key, item) in [
+        ("command", value(spec.command.as_str())),
+        ("args", value(args)),
+    ] {
+        match entry.get_mut(key) {
+            Some(existing) => *existing = item,
+            None => {
+                entry.insert(key, item);
+            }
+        }
+    }
+    write_config(&path, &doc.to_string())
+}
+
+/// Текст и разобранный документ; нет файла — пустые.
+fn read_config(path: &Path) -> anyhow::Result<(String, DocumentMut)> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let doc = text
+        .parse()
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    Ok((text, doc))
+}
+
+/// Пишет по исходному пути (а не через rename), чтобы не сломать symlink на dotfiles.
+fn write_config(path: &Path, text: &str) -> anyhow::Result<()> {
+    fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Проверка до вопросов пользователю: Codex поддерживает только пользовательскую область.

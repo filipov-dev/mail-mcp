@@ -1,18 +1,17 @@
 //! `mail-mcp call` — вызов инструментов сервера из консоли.
 //!
 //! Сервер собирается тем же кодом, что в `serve` ([`crate::setup`]): та же политика профиля
-//! (читается при каждом вызове), тот же журнал выдачи, `--allow-path` только сужает. Вызов
-//! идёт через MCP-клиент в этом же процессе ([`mcp_kit::call`]), поэтому проверка
-//! аргументов и ответы те же, что у агента.
+//! (читается при каждом вызове), тот же журнал выдачи, те же каталоги и логи. Вызов идёт
+//! через MCP-клиент в этом же процессе ([`mcp_kit::call`]), поэтому проверка аргументов и
+//! ответы те же, что у агента.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::anyhow;
 use clap::Args;
 use mcp_kit::call::{self, CallArgs, Session, TerminalIo};
 
-use crate::cli::serve::{init_logging, load_setup};
+use crate::cli::serve::load_setup;
 use crate::setup::{DEFAULT_PROFILE, PROFILE_ENV, Setup};
 
 const CALL_HELP: &str = "\
@@ -25,8 +24,8 @@ and objects; a comma-separated list for an array of strings), `name:=JSON` is al
 --args takes all arguments as one JSON object (`-` reads it from stdin).
 
 The same mail policy as `serve` applies: only messages allowed by the approved policy of the \
-profile are visible, and every message returned is written to the journal. --allow-path only \
-narrows the extra directories of the profile.";
+profile are visible, and every message returned is written to the journal. All settings are in \
+the profile and change only in `mail-mcp ui`.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = CALL_HELP)]
@@ -34,16 +33,12 @@ pub struct CallCommand {
     /// Profile (one mailbox).
     #[arg(long, env = PROFILE_ENV, default_value = DEFAULT_PROFILE)]
     pub profile: String,
-    /// Limit the extra directories of the profile to this one. Repeatable.
-    #[arg(long, value_name = "DIR")]
-    pub allow_path: Vec<PathBuf>,
     #[command(flatten)]
     pub call: CallArgs,
 }
 
 pub async fn run(args: CallCommand) -> anyhow::Result<ExitCode> {
-    init_logging(None)?;
-    let setup = load_setup(&args.profile, &args.allow_path)?;
+    let setup = load_setup(&args.profile)?;
     let outcome = call_with(setup, &args.call, &mut TerminalIo::default()).await?;
     Ok(ExitCode::from(outcome.exit_code()))
 }
@@ -113,7 +108,12 @@ mod tests {
         assert_eq!(args.call.tool.as_deref(), Some("get_message"));
         assert_eq!(args.call.params, ["id=INBOX/1/2"]);
         assert_eq!(parse(&[]).profile, "default");
-        assert!(Wrapper::try_parse_from(["call", "--allow-write"]).is_err());
+        for flag in ["--allow-path", "--allow-write", "--log-level"] {
+            assert!(
+                Wrapper::try_parse_from(["call", flag, "x"]).is_err(),
+                "{flag}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -131,7 +131,7 @@ mod tests {
             imap: ImapOptions::default(),
             jq: mail_mcp_core::jq::JqRunner::in_process(),
         };
-        let setup = Setup::load("work", &[], &repo, None, &sources).unwrap();
+        let setup = Setup::load("work", &repo, None, &sources).unwrap();
         let mut io = BufferIo::default();
         let args = parse(&["--profile", "work"]);
         let outcome = call_with(setup, &args.call, &mut io).await.unwrap();
