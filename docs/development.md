@@ -10,7 +10,7 @@
 
 ## Сборка и проверки
 
-Нужен Rust не старше `rust-version` из корневого `Cargo.toml`; `rust-toolchain.toml` выбирает стабильный канал с `rustfmt` и `clippy`. Для криптографии TLS нужен C-компилятор; системные библиотеки D-Bus и OpenSSL не нужны.
+Нужен Rust не старше `rust-version` из корневого `Cargo.toml`; `rust-toolchain.toml` выбирает стабильный канал с `rustfmt` и `clippy`. Для криптографии TLS и встроенной SQLite нужен C-компилятор; системные библиотеки D-Bus и OpenSSL не нужны.
 
 ```bash
 cargo build --release

@@ -126,8 +126,8 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
-    /// `exe` — абсолютный путь к бинарнику. Путь не канонизируется: при установке через
-    /// Homebrew symlink в `bin/` переживает обновление версии, а путь в `Cellar` — нет.
+    /// `exe` — абсолютный путь к бинарнику, который переживает обновление
+    /// ([`mcp_kit::exe::registration_path`]). Путь не меняется.
     pub fn new(name: &str, exe: &Path, profile: &str) -> anyhow::Result<Self> {
         validate_server_name(name)?;
         if !exe.is_absolute() {

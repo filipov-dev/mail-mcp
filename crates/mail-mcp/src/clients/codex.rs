@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 use super::{ServerSpec, is_own_command};
 use crate::ui::Ui;
@@ -44,9 +44,10 @@ pub struct PreviousEntry {
     pub own: bool,
 }
 
-/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются; если
-/// `[mcp_servers.<имя>]` уже есть, таблица очищается и заполняется заново на том же месте
-/// (с теми же комментариями над заголовком).
+/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются. Если
+/// запись `<имя>` уже есть, она остаётся на своём месте (с комментариями над заголовком): у
+/// своей записи прочие поля (`env`, таймауты, `enabled`) сохраняются, чужая заменяется
+/// целиком.
 pub fn apply_entry(
     doc: &mut DocumentMut,
     spec: &ServerSpec,
@@ -62,46 +63,70 @@ pub fn apply_entry(
         .as_table_mut()
         .context("`mcp_servers` in the Codex config is not a table; edit it manually")?;
 
-    let mut args = Array::new();
-    for arg in &spec.args {
-        args.push(arg.as_str());
-    }
-
-    let previous = match servers.get_mut(&spec.name) {
-        Some(Item::Table(table)) => {
+    let Some(item) = servers.get_mut(&spec.name) else {
+        servers.insert(&spec.name, new_entry(spec));
+        return Ok(None);
+    };
+    let previous = match item.as_table_like_mut() {
+        Some(entry) => {
             let previous = PreviousEntry {
-                keys: table.iter().map(|(key, _)| key.to_owned()).collect(),
-                own: table
+                keys: entry.iter().map(|(key, _)| key.to_owned()).collect(),
+                own: entry
                     .get("command")
                     .and_then(Item::as_str)
                     .is_some_and(is_own_command),
             };
-            table.clear();
-            table.insert("command", value(spec.command.as_str()));
-            table.insert("args", value(args));
-            Some(previous)
-        }
-        Some(other) => {
-            let previous = PreviousEntry {
-                keys: vec![format!("<{}>", other.type_name())],
-                own: false,
-            };
-            *other = Item::Table(new_entry(spec, args));
-            Some(previous)
+            if !previous.own {
+                entry.clear();
+            }
+            set_command(entry, spec);
+            previous
         }
         None => {
-            servers.insert(&spec.name, Item::Table(new_entry(spec, args)));
-            None
+            let keys = vec![format!("<{}>", item.type_name())];
+            *item = new_entry(spec);
+            PreviousEntry { keys, own: false }
         }
     };
-    Ok(previous)
+    Ok(Some(previous))
 }
 
-fn new_entry(spec: &ServerSpec, args: Array) -> Table {
+fn new_entry(spec: &ServerSpec) -> Item {
     let mut table = Table::new();
-    table.insert("command", value(spec.command.as_str()));
-    table.insert("args", value(args));
-    table
+    set_command(&mut table, spec);
+    Item::Table(table)
+}
+
+/// Меняет в записи только `command` и `args`. Одинаковые значения не переписываются: у них
+/// остаётся своё форматирование.
+fn set_command(entry: &mut dyn TableLike, spec: &ServerSpec) {
+    if entry.get("command").and_then(Item::as_str) != Some(spec.command.as_str()) {
+        set_value(entry, "command", spec.command.as_str().into());
+    }
+    let same_args = entry
+        .get("args")
+        .and_then(Item::as_array)
+        .is_some_and(|args| {
+            args.iter()
+                .map(Value::as_str)
+                .eq(spec.args.iter().map(|arg| Some(arg.as_str())))
+        });
+    if !same_args {
+        set_value(entry, "args", Array::from_iter(&spec.args).into());
+    }
+}
+
+/// Меняет значение поля, сохраняя комментарий в его строке.
+fn set_value(entry: &mut dyn TableLike, key: &str, mut new: Value) {
+    match entry.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+        }
+        None => {
+            entry.insert(key, Item::Value(new));
+        }
+    }
 }
 
 /// Запись сервера в виде TOML для показа пользователю.
@@ -133,15 +158,18 @@ pub fn register(
     );
     let foreign = previous.as_ref().is_some_and(|previous| !previous.own);
     if let Some(previous) = &previous {
-        let whose = if previous.own {
-            "mail-mcp"
+        let keys = previous.keys.join(", ");
+        message.push_str(&if previous.own {
+            format!(
+                "\n\nIt updates `command` and `args` of the existing `{name}` entry (mail-mcp; \
+                 keys: {keys}) and keeps the rest."
+            )
         } else {
-            "another server, not mail-mcp"
-        };
-        message.push_str(&format!(
-            "\n\nIt replaces the existing `{name}` entry ({whose}; keys: {}).",
-            previous.keys.join(", ")
-        ));
+            format!(
+                "\n\nIt replaces the existing `{name}` entry (another server, not mail-mcp; \
+                 keys: {keys})."
+            )
+        });
     }
     ui.say(&message);
     if foreign {
@@ -189,18 +217,7 @@ pub fn repair(codex_home: &Path, spec: &ServerSpec) -> anyhow::Result<()> {
                 .is_some_and(is_own_command)
         })
         .with_context(|| format!("`{}` does not run mail-mcp any more", spec.name))?;
-    let args: Array = spec.args.iter().map(String::as_str).collect();
-    for (key, item) in [
-        ("command", value(spec.command.as_str())),
-        ("args", value(args)),
-    ] {
-        match entry.get_mut(key) {
-            Some(existing) => *existing = item,
-            None => {
-                entry.insert(key, item);
-            }
-        }
-    }
+    set_command(entry, spec);
     write_config(&path, &doc.to_string())
 }
 
@@ -330,7 +347,7 @@ model = "gpt-5-mini"
     }
 
     #[test]
-    fn replaces_entry_and_preserves_everything_else() {
+    fn own_entry_gets_the_command_and_keeps_everything_else() {
         let mut doc: DocumentMut = EXISTING.parse().unwrap();
         let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
         assert_eq!(previous.keys, ["command", "args", "env"]);
@@ -349,11 +366,50 @@ bearer_token_env_var = "LEGACY_TOKEN"
 [mcp_servers.mail]
 command = "/usr/local/bin/mail-mcp"
 args = ["serve", "--profile", "codex"]
+env = { SOME = "old-secret-value" }
 
 [profiles.fast]
 model = "gpt-5-mini"
 "#
         );
+    }
+
+    #[test]
+    fn only_foreign_entries_are_replaced_completely() {
+        // Свои записи: с удалённым параметром и переменными в отдельной таблице и в одну
+        // строку.
+        for own in [
+            "[mcp_servers.mail]\ncommand = \"/old/mail-mcp\" # ours\n\
+             args = [\"serve\", \"--log-level\", \"debug\"]\n\
+             startup_timeout_sec = 30\nenabled = false\n\n\
+             [mcp_servers.mail.env]\nSOME = \"kept\"\n",
+            "[mcp_servers]\nmail = { command = \"mail-mcp\", args = [\"serve\"], \
+             startup_timeout_sec = 30, enabled = false, env = { SOME = \"kept\" } }\n",
+        ] {
+            let mut doc: DocumentMut = own.parse().unwrap();
+            assert!(apply_entry(&mut doc, &spec()).unwrap().unwrap().own);
+            let text = doc.to_string();
+            assert_eq!(text.contains("# ours"), own.contains("# ours"), "{text}");
+            assert!(!text.contains("--log-level"), "{text}");
+            let doc: DocumentMut = text.parse().unwrap();
+            let entry = &doc["mcp_servers"]["mail"];
+            assert_eq!(entry["command"].as_str(), Some(spec().command.as_str()));
+            assert_eq!(entry["args"].as_array().unwrap().len(), 3);
+            assert_eq!(entry["startup_timeout_sec"].as_integer(), Some(30));
+            assert_eq!(entry["enabled"].as_bool(), Some(false));
+            assert_eq!(entry["env"]["SOME"].as_str(), Some("kept"));
+        }
+
+        for foreign in [
+            "[mcp_servers.mail]\ncommand = \"npx\"\nenv = { SOME = \"theirs\" }\n",
+            "[mcp_servers]\nmail = { command = \"npx\", env = { SOME = \"theirs\" } }\n",
+        ] {
+            let mut doc: DocumentMut = foreign.parse().unwrap();
+            assert!(!apply_entry(&mut doc, &spec()).unwrap().unwrap().own);
+            let text = doc.to_string();
+            assert!(text.contains(&spec().command), "{text}");
+            assert!(!text.contains("theirs"), "{text}");
+        }
     }
 
     #[test]
@@ -389,7 +445,8 @@ model = "gpt-5-mini"
             let text = ui.text();
             assert!(
                 text.contains(
-                    "replaces the existing `mail` entry (mail-mcp; keys: command, args, env)"
+                    "updates `command` and `args` of the existing `mail` entry (mail-mcp; \
+                     keys: command, args, env) and keeps the rest"
                 ),
                 "{text}"
             );

@@ -384,7 +384,7 @@ impl Backend for SystemBackend {
     fn registrations(&self) -> Clients {
         let cwd = std::env::current_dir().ok();
         let found = registrations::find(&ConfigPaths::discover(cwd.as_deref()), &IDENTITY);
-        let exe = std::env::current_exe();
+        let exe = mcp_kit::exe::registration_path();
         let plan = |registration: &Registration| {
             let exe = exe.as_deref().map_err(text)?;
             let place = Place {
@@ -407,7 +407,7 @@ impl Backend for SystemBackend {
     }
 
     fn repair_registration(&self, registration: &Registration) -> Result<String, String> {
-        let exe = std::env::current_exe().map_err(text)?;
+        let exe = mcp_kit::exe::registration_path().map_err(text)?;
         let cwd = std::env::current_dir().ok();
         let codex_home = codex::default_codex_home().map_err(chain)?;
         let place = Place {

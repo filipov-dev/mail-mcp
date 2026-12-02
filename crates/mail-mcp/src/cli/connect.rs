@@ -28,9 +28,12 @@ connect does not create or change the profile. The mailbox, its credentials, the
 and all other settings change only in `mail-mcp ui`; until you set up the mailbox and the \
 policy there, the server starts, but no messages are visible to the agent.
 
-An existing entry with the same name that runs mail-mcp is replaced after confirmation (or \
-with --yes). An entry with the same name that runs another server is replaced only after an \
-explicit answer in the terminal, never with --yes.";
+An existing entry with the same name that runs mail-mcp is updated after confirmation (or \
+with --yes). In Codex, it gets only a new command and arguments and keeps its other fields. In \
+Claude Code, it is removed and added again: if it would lose its environment variables, \
+connect changes nothing, exits with an error and says what to do. If the entry already runs \
+this command, it stays as is. An entry with the same name that runs another server is replaced \
+completely and only after an explicit answer in the terminal, never with --yes.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = CONNECT_HELP)]
@@ -55,7 +58,7 @@ pub struct ConnectArgs {
 }
 
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
-    let exe = std::env::current_exe().context("cannot determine the path of mail-mcp")?;
+    let exe = mcp_kit::exe::registration_path().context("cannot determine the path of mail-mcp")?;
     let codex_home = codex::default_codex_home()?;
     let mut paths = ConfigPaths::discover(std::env::current_dir().ok().as_deref());
     paths.codex_config = Some(codex::config_path(&codex_home));
@@ -90,9 +93,15 @@ pub fn connect(env: &mut ConnectEnv<'_>, args: &ConnectArgs) -> anyhow::Result<(
         .clone()
         .unwrap_or_else(|| default_server_name(profile));
     let spec = ServerSpec::new(&name, &env.exe, profile)?;
-    match client {
-        ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
-        ClientKind::Codex => codex::ensure_scope(args.scope)?,
+    let up_to_date = match client {
+        ClientKind::ClaudeCode => claude::is_up_to_date(&env.paths, args.scope, &spec)?,
+        ClientKind::Codex => {
+            codex::ensure_scope(args.scope)?;
+            false
+        }
+    };
+    if client == ClientKind::ClaudeCode && !up_to_date {
+        claude::ensure_available(env.runner)?;
     }
 
     if env.repo.get(profile)?.is_none() {
@@ -103,6 +112,16 @@ pub fn connect(env: &mut ConnectEnv<'_>, args: &ConnectArgs) -> anyhow::Result<(
     }
     report_other_registrations(env.ui, &env.paths, client, profile, &name);
 
+    if up_to_date {
+        env.ui.say(&format!(
+            "Claude Code ({} scope) already runs `{}` as MCP server `{}`; its config was not \
+             changed.",
+            args.scope.as_str(),
+            spec.display(),
+            spec.name
+        ));
+        return Ok(());
+    }
     let registered = match client {
         ClientKind::ClaudeCode => {
             claude::register(env.runner, env.ui, args.scope, &spec, args.yes)?
@@ -200,11 +219,30 @@ mod tests {
             self.dir.path().join("codex")
         }
 
+        fn claude_config(&self, scope: Scope) -> PathBuf {
+            self.dir.path().join(match scope {
+                Scope::User => ".claude.json",
+                Scope::Project => ".mcp.json",
+            })
+        }
+
+        /// Запись `mail` в файле Claude Code области `scope`.
+        fn claude_entry(&self, scope: Scope, command: &str, args: &[&str], env: &[&str]) {
+            let env: serde_json::Map<_, _> = env
+                .iter()
+                .map(|name| ((*name).to_owned(), "secret-value".into()))
+                .collect();
+            let json = serde_json::json!({ "mcpServers": { "mail": {
+                "command": command, "args": args, "env": env
+            } } });
+            fs::write(self.claude_config(scope), json.to_string()).unwrap();
+        }
+
         fn connect(&mut self, args: &ConnectArgs) -> anyhow::Result<()> {
             let codex_home = self.codex_home();
             let paths = ConfigPaths {
-                claude_json: Some(self.dir.path().join(".claude.json")),
-                project_mcp_json: None,
+                claude_json: Some(self.claude_config(Scope::User)),
+                project_mcp_json: Some(self.claude_config(Scope::Project)),
                 codex_config: Some(codex::config_path(&codex_home)),
             };
             let mut env = ConnectEnv {
@@ -300,6 +338,113 @@ mod tests {
                 )
             ]
         );
+    }
+
+    const SERVE: &[&str] = &["serve", "--profile", "default"];
+
+    #[test]
+    fn a_claude_entry_that_would_lose_its_environment_is_not_replaced() {
+        for (scope, flags) in [
+            (Scope::User, &["claude-code"][..]),
+            (Scope::User, &["claude-code", "--yes"][..]),
+            (Scope::Project, &["claude-code", "--scope", "project"][..]),
+            (
+                Scope::Project,
+                &["claude-code", "--scope", "project", "--yes"][..],
+            ),
+        ] {
+            let mut fixture = Fixture::new(&[]);
+            fixture.claude_entry(
+                scope,
+                "/old/mail-mcp",
+                SERVE,
+                &["HTTPS_PROXY", PROFILE_ENV, "RUST_LOG"],
+            );
+            let err = fixture.connect(&parse(flags)).unwrap_err().to_string();
+            let spec = ServerSpec::new("mail", Path::new(TEST_EXE), "default").unwrap();
+            for part in [
+                "`mail`".to_owned(),
+                "(HTTPS_PROXY, RUST_LOG)".to_owned(),
+                "would lose them".to_owned(),
+                spec.display(),
+                format!("`claude mcp remove --scope {} mail`", scope.as_str()),
+            ] {
+                assert!(err.contains(&part), "{part}: {err}");
+            }
+            assert!(!err.contains("secret-value"), "{err}");
+            // Ни вызовов `claude`, ни вопросов.
+            assert!(
+                fixture.runner.calls.is_empty(),
+                "{:?}",
+                fixture.runner.calls
+            );
+            assert!(fixture.ui.output.is_empty() && fixture.ui.questions.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_same_claude_entry_is_left_alone() {
+        for (scope, flags) in [
+            (Scope::User, &["claude-code"][..]),
+            (Scope::Project, &["claude-code", "--scope", "project"][..]),
+        ] {
+            let mut fixture = Fixture::new(&[]);
+            fixture.claude_entry(scope, TEST_EXE, SERVE, &["HTTPS_PROXY"]);
+            fixture.connect(&parse(flags)).unwrap();
+            assert!(
+                fixture.runner.calls.is_empty(),
+                "{:?}",
+                fixture.runner.calls
+            );
+            assert!(fixture.ui.questions.is_empty());
+            let out = fixture.ui.text();
+            assert!(out.contains("config was not changed"), "{out}");
+            assert!(!out.contains("Done:"), "{out}");
+        }
+    }
+
+    #[test]
+    fn other_claude_entries_are_registered_as_before() {
+        let own = "/old/mail-mcp";
+        for (scope, command, env) in [
+            (Scope::User, own, &[][..]),
+            // Переменную профиля заменяет `--profile`.
+            (Scope::User, own, &[PROFILE_ENV][..]),
+            // Другая область и чужая запись: о них спросит `claude::register`.
+            (Scope::Project, own, &["HTTPS_PROXY"][..]),
+            (Scope::User, "npx", &["HTTPS_PROXY"][..]),
+        ] {
+            let mut fixture = Fixture::new(&[]);
+            fixture.claude_entry(scope, command, SERVE, env);
+            fixture.connect(&parse(&["claude-code", "--yes"])).unwrap();
+            let spec = ServerSpec::new("mail", Path::new(TEST_EXE), "default").unwrap();
+            assert_eq!(
+                fixture.runner.calls,
+                [
+                    vec!["--version".to_owned()],
+                    claude::add_args(Scope::User, &spec)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_claude_config_is_an_error() {
+        let mut fixture = Fixture::new(&[]);
+        fs::write(fixture.claude_config(Scope::User), "{").unwrap();
+        let err = fixture
+            .connect(&parse(&["claude-code", "--yes"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".claude.json"), "{err}");
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert!(fixture.runner.calls.is_empty());
+
+        // Файл другой области не мешает.
+        fixture
+            .connect(&parse(&["claude-code", "--scope", "project", "--yes"]))
+            .unwrap();
+        assert_eq!(fixture.runner.calls.len(), 2);
     }
 
     #[test]

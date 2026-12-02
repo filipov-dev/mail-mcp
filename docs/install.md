@@ -73,7 +73,9 @@ brew update && brew upgrade filipov-dev/tap/mail-mcp
 brew uninstall filipov-dev/tap/mail-mcp
 ```
 
-На macOS `connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `mail-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/mail-mcp`, и после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `mail-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v mail-mcp`.
+При установке через Homebrew (macOS и Linux) в конфигурацию клиента записывается ссылка `…/bin/mail-mcp`, а если её нет — `…/opt/mail-mcp/bin/mail-mcp`. После `brew upgrade` она ведёт на новую версию, и подключать клиентов заново не нужно: достаточно перезапустить их.
+
+Прежние версии в Linux записывали путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать. Если такой путь уже есть в записи, один раз повторите `connect` с теми же `--name`, `--profile` и `--scope`. Клавиша `f` в `mail-mcp ui` меняет путь, только если исправляет в записи другую ошибку. Если замена записи Claude Code удалила бы её переменные окружения, `connect` ничего не меняет и показывает команду, которую нужно вписать вручную.
 
 ## Готовый архив
 
@@ -108,7 +110,7 @@ codesign -dv --verbose=2 /usr/local/bin/mail-mcp
 
 ## Windows
 
-Для Windows есть только архив `mail-mcp-<тег>-windows-x86_64.zip` на [странице релизов](https://github.com/filipov-dev/mail-mcp/releases): установочного скрипта и Homebrew нет. Внутри — каталог с `mail-mcp.exe`, `README.md` и лицензиями. Бинарнику не нужен Visual C++ Redistributable и другие библиотеки. Учётные данные и правила хранятся в Windows Credential Manager (общие учётные данные с `dev.filipov.mail-mcp`, `mail-mcp.policy` и `mail-mcp.account` в имени).
+Для Windows есть только архив `mail-mcp-<тег>-windows-x86_64.zip` на [странице релизов](https://github.com/filipov-dev/mail-mcp/releases): установочного скрипта и Homebrew нет. Внутри — каталог с `mail-mcp.exe`, `README.md` и лицензиями. Бинарнику не нужен Visual C++ Redistributable и другие библиотеки. Учётные данные и правила хранятся в Windows Credential Manager (общие учётные данные с `dev.filipov.mail-mcp`, `mail-mcp.policy` и `mail-mcp.account` в имени, а если вы включали кэш заголовков — ещё с `mail-mcp.cache`).
 
 Скачайте архив и `SHA256SUMS` в один каталог и выполните в PowerShell из него (тег замените на нужный):
 
@@ -150,7 +152,7 @@ mail-mcp --version
 
 ## Из исходников
 
-Нужен Rust 1.88 или новее (`rustup` подхватит канал из `rust-toolchain.toml`) и C-компилятор для криптографии TLS. Системные библиотеки D-Bus и OpenSSL не нужны.
+Нужен Rust 1.88 или новее (`rustup` подхватит канал из `rust-toolchain.toml`) и C-компилятор: он собирает криптографию TLS и встроенную SQLite (кэш заголовков). Системные библиотеки D-Bus и OpenSSL не нужны.
 
 ```bash
 cargo build --release
@@ -182,6 +184,6 @@ mail-mcp call list_mailboxes  # папки, в которых могут быт�
 ## Удаление
 
 1. Отключите сервер в клиентах: `claude mcp remove --scope user mail` (или `mail-<профиль>`), таблица `[mcp_servers.mail]` в `~/.codex/config.toml` или запись в конфигурации другого клиента. Какие регистрации есть, показывает вкладка `4 Clients` в `mail-mcp ui`.
-2. Удалите профили в `mail-mcp ui` (`D` в списке профилей): вместе с профилем удаляются пароль приложения, токены OAuth, одобренные настройки ящика и правила. Журнал выдачи при этом остаётся.
+2. Удалите профили в `mail-mcp ui` (`D` в списке профилей): вместе с профилем удаляются все его секреты и одобрения (настройки ящика, правила, каталоги, кэш) и кэш заголовков. Журнал выдачи при этом остаётся.
 3. Отзовите пароль приложения или доступ OAuth-приложения у почтового провайдера ([Почтовые провайдеры](providers.md)).
-4. Удалите бинарник (`brew uninstall filipov-dev/tap/mail-mcp` или файл из `PATH`) и каталоги `~/.config/mail-mcp` (профили) и `~/.local/share/mail-mcp` (журнал выдачи); в Linux — с учётом `XDG_CONFIG_HOME` и `XDG_DATA_HOME`, в Windows — `%APPDATA%\mail-mcp`.
+4. Удалите бинарник (`brew uninstall filipov-dev/tap/mail-mcp` или файл из `PATH`) и каталоги `~/.config/mail-mcp` (профили) и `~/.local/share/mail-mcp` (журнал выдачи и кэш заголовков); в Linux — с учётом `XDG_CONFIG_HOME` и `XDG_DATA_HOME`, в Windows — `%APPDATA%\mail-mcp`.
