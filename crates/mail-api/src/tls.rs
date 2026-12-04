@@ -8,6 +8,9 @@
 /// провайдер уже стоит, он остаётся.
 pub fn install_crypto_provider() {
     // Ошибка значит, что провайдер процесса уже выбран, — это не сбой.
+    // rustls 0.23.48 пометил ring устаревшим (нет постквантовых алгоритмов). Провайдер
+    // остаётся прежним: aws-lc-rs не собирается статически под musl без cmake (Cargo.toml).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
