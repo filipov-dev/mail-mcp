@@ -12,9 +12,18 @@ use mcp_kit::removed::{self, Parsed};
 // Часть API одобренных значений и профилей нужна только TUI.
 #[allow(dead_code)]
 mod approved;
+// Опознание агентов и права на профиль: `serve` (ворота) и TUI (вкладка Agents).
+// На Windows детекции нет: часть модуля агентов не используется.
+#[cfg_attr(windows, allow(dead_code))]
+mod agent;
+#[cfg_attr(windows, allow(dead_code))]
+mod agents;
 mod cache;
 mod cli;
 mod clients;
+// Ворота доступа: на Windows детекции нет, доступ режет политика.
+#[cfg(unix)]
+mod gate;
 mod keys;
 #[allow(dead_code)]
 mod profiles;

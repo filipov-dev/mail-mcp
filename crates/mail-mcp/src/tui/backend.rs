@@ -25,6 +25,7 @@ use super::input::SecretText;
 use super::mailbox::Credentials;
 use super::marks::thread_searches;
 use super::preview::{self, PreviewData, PreviewMessage};
+use crate::agents::AgentEntry;
 use crate::approved::{self, LoadedValue, Saved};
 use crate::clients::claude::SystemRunner;
 use crate::clients::repair::{self, Place};
@@ -97,6 +98,13 @@ pub trait Backend {
     /// Сохраняет политику; расширение — после одобрения владельца.
     fn save_policy(&self, profile: &str, policy: &Policy) -> Result<Saved, String>;
     fn journal(&self, profile: &str, filter: &JournalFilter) -> Result<Vec<JournalEntry>, String>;
+    /// Агенты профиля: записи `agents.toml` и допущенные из системного хранилища
+    /// ([`crate::agents::entries`]).
+    fn agents(&self, profile: &str) -> Result<Vec<AgentEntry>, String>;
+    /// Выдаёт или отзывает права агентам; расширение — после одобрения владельца.
+    fn save_agent_grants(&self, profile: &str, agents: &[String]) -> Result<Saved, String>;
+    /// Удаляет запись агента из `agents.toml`; права не трогает.
+    fn forget_agent(&self, key: &str) -> Result<bool, String>;
     /// Удаляет записи журнала старше `before` (секунды Unix).
     fn prune_journal(&self, profile: &str, before: i64) -> Result<usize, String>;
     /// Меняет срок хранения журнала в `profiles.toml`.
@@ -317,6 +325,22 @@ impl Backend for SystemBackend {
     fn journal(&self, profile: &str, filter: &JournalFilter) -> Result<Vec<JournalEntry>, String> {
         let path = self.repo.journal_path(profile).map_err(chain)?;
         FileJournal::new(path).list(filter).map_err(text)
+    }
+
+    fn agents(&self, profile: &str) -> Result<Vec<AgentEntry>, String> {
+        let registry = crate::agents::AgentRegistry::open_default().map_err(chain)?;
+        let store = crate::agents::forget_store().map_err(chain)?;
+        crate::agents::entries(&registry, &store, profile).map_err(chain)
+    }
+
+    fn save_agent_grants(&self, profile: &str, agents: &[String]) -> Result<Saved, String> {
+        crate::agents::save_agents(profile, agents.to_vec()).map_err(chain)
+    }
+
+    fn forget_agent(&self, key: &str) -> Result<bool, String> {
+        crate::agents::AgentRegistry::open_default()
+            .and_then(|registry| registry.forget(key))
+            .map_err(chain)
     }
 
     fn prune_journal(&self, profile: &str, before: i64) -> Result<usize, String> {

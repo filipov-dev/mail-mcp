@@ -18,6 +18,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::{Layer as _, Registry};
 
 use crate::approved::BIN;
+#[cfg(unix)]
+use crate::gate::GateServer;
 use crate::profiles::ProfileRepo;
 use crate::setup::{DEFAULT_PROFILE, PROFILE_ENV, Setup, Sources};
 
@@ -34,6 +36,11 @@ All settings are in the profile and change only in `mail-mcp ui`.
 
 The server only reads mail. Which messages the agent sees is decided by the mail policy of the \
 profile (mode and allow rules); without an approved policy no messages are visible. Policy changes take effect without restarting the server.
+
+Access is granted per MCP client: the client that starts the server is detected (macOS and \
+Linux), and until the owner grants it access in `mail-mcp ui` (the Agents tab), the server \
+answers with a single tool, `access_status`. The connection is recorded in the agent list of \
+the profile. `mail-mcp call` runs in your terminal and is not affected.
 
 The mailbox settings and credentials (app password or OAuth) are read from the system keychain; \
 the credentials are read on the first tool call that needs the mailbox. The server starts \
@@ -57,6 +64,22 @@ pub struct ServeArgs {
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let setup = load_setup(&args.profile)?;
+    // Ворота доступа: агент без выданных прав получает только `access_status` и не увидит
+    // ни одного инструмента ящика. Windows без детекции — без ворот.
+    #[cfg(unix)]
+    if let Some(gate) = access_gate(&args.profile) {
+        tracing::info!(
+            profile = %args.profile,
+            agent = %gate.agent_key(),
+            "starting without mailbox tools: the agent has no access yet"
+        );
+        let running = gate
+            .serve(stdio())
+            .await
+            .context("MCP initialization over stdio failed")?;
+        running.waiting().await.context("MCP server task failed")?;
+        return Ok(());
+    }
     tracing::info!(profile = %args.profile, "starting the mail MCP server");
     let running = setup
         .server()
@@ -65,6 +88,58 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .context("MCP initialization over stdio failed")?;
     running.waiting().await.context("MCP server task failed")?;
     Ok(())
+}
+
+/// Определяет агента, записывает подключение в список агентов и возвращает ворота, если
+/// прав у агента нет.
+///
+/// Хранилище прав не читается — ворота закрыты (как у политики: сбой не открывает
+/// доступ).
+#[cfg(unix)]
+fn access_gate(profile: &str) -> Option<GateServer> {
+    let agent = crate::agent::detect();
+    let granted = match crate::agents::load_agents(profile) {
+        Ok(agents) => agents,
+        Err(err) => {
+            let warning = crate::agents::load_agents_warning(profile, &err);
+            eprintln!("{BIN}: {warning}");
+            tracing::warn!("{warning}");
+            Vec::new()
+        }
+    };
+    record_agent(&agent);
+    if granted.contains(&agent.key) {
+        return None;
+    }
+    let warning = format!(
+        "the agent `{}` is not granted access to profile `{profile}`; the server starts with \
+         `access_status` only, the owner grants access in `{BIN} ui` (the Agents tab)",
+        agent.key
+    );
+    eprintln!("{BIN}: {warning}");
+    tracing::warn!("{warning}");
+    Some(GateServer::new(BIN, profile, agent))
+}
+
+/// Пишет подключение в `agents.toml`, чтобы владелец увидел агента в TUI. Человеческий
+/// контекст (запуск из терминала) не пишется; сбой записи — предупреждение, не ошибка
+/// запуска.
+#[cfg(unix)]
+fn record_agent(agent: &crate::agent::Identity) {
+    if !agent.known && crate::agent::human_context(agent) {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|span| span.as_secs())
+        .unwrap_or(0);
+    match crate::agents::AgentRegistry::open_default()
+        .and_then(|registry| registry.record(agent, now))
+    {
+        Ok(true) => tracing::info!(agent = %agent.key, "new agent recorded in agents.toml"),
+        Ok(false) => {}
+        Err(err) => tracing::warn!("failed to record the agent: {err:#}"),
+    }
 }
 
 /// Включает логи с уровнем из профиля, собирает сервер профиля с системными хранилищами и

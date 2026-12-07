@@ -138,6 +138,47 @@ async fn lists_read_only_tools() {
     assert!(status.success());
 }
 
+/// Подключившийся агент без выданных прав: вместо инструментов почты — один
+/// `access_status`, который объясняет, где владелец выдаёт права. На Windows детекции
+/// нет и ворота не ставятся.
+#[cfg(unix)]
+#[tokio::test]
+async fn ungranted_agent_gets_only_access_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = serve(dir.path());
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let client = tokio::time::timeout(TIMEOUT, ().serve((stdout, stdin)))
+        .await
+        .unwrap()
+        .unwrap();
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+    assert_eq!(names, ["access_status"], "{names:?}");
+    let result = client
+        .call_tool(rmcp::model::CallToolRequestParams::new(
+            "access_status".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or_default());
+    let text = result
+        .content
+        .first()
+        .and_then(|block| block.as_text().map(|text| text.text.clone()))
+        .unwrap_or_default();
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["profile"], "ci-serve-contract");
+    assert_eq!(value["granted"], false);
+    let message = value["message"].as_str().unwrap();
+    assert!(message.contains("mail-mcp ui"), "{message}");
+    assert!(message.contains("restart"), "{message}");
+    // Подключение записано в список агентов.
+    let agents = std::fs::read_to_string(dir.path().join("agents.toml")).unwrap();
+    assert!(agents.contains("[agents."), "{agents}");
+    client.cancel().await.unwrap();
+}
+
 /// Прежняя регистрация с удалёнными параметрами: вместо инструментов почты сервер сообщает,
 /// что нужно открыть `mail-mcp ui`, и выходит с кодом 2.
 #[tokio::test]
@@ -191,7 +232,10 @@ async fn log_level_comes_from_the_profile() {
     };
     let output = start("info").await.unwrap();
     let err = String::from_utf8(output.stderr).unwrap();
-    assert!(err.contains("starting the mail MCP server"), "{err}");
+    // Уровень `info` работает: видно стартовое сообщение, несмотря на `RUST_LOG=error`.
+    // В тестах агенту права не выданы, поэтому сервер стартует с одними воротами.
+    assert!(err.contains("starting"), "{err}");
+    assert!(err.contains("the agent"), "{err}");
 
     let output = start("=[").await.unwrap();
     assert!(!output.status.success());

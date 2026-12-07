@@ -13,6 +13,7 @@
 //! Состояние и клавиши — в [`app`], отрисовка — в [`view`], сервисная часть — за трейтом
 //! [`backend::Backend`], поэтому тесты не трогают терминал, хранилище, Touch ID и сеть.
 
+mod agents;
 mod app;
 mod backend;
 mod input;
@@ -105,6 +106,7 @@ fn load_profile<B: Backend>(backend: &B, app: &mut App, name: &str) {
         .map(|d| d.journal.filter())
         .unwrap_or_default();
     app.set_journal(name, backend.journal(name, &filter));
+    app.set_agents(name, backend.agents(name));
 }
 
 fn now() -> i64 {
@@ -187,6 +189,32 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
             app.set_journal(&profile, backend.journal(&profile, &filter));
             app.set_status("journal loaded");
         }
+        Command::LoadAgents { profile } => {
+            app.set_agents(&profile, backend.agents(&profile));
+            app.set_status("agents loaded");
+        }
+        Command::SaveAgents { profile, agents } => {
+            match backend.save_agent_grants(&profile, &agents) {
+                Ok(saved) => app.set_status(format!(
+                    "{}: restart the MCP client to apply",
+                    saved_message("agent access", saved)
+                )),
+                // Отказ владельца: прежние права действуют.
+                Err(err) => app.set_status(format!("not saved, the previous agents apply: {err}")),
+            }
+            app.set_agents(&profile, backend.agents(&profile));
+        }
+        Command::ForgetAgent { profile, key } => match backend.forget_agent(&key) {
+            Ok(true) => {
+                app.set_agents(&profile, backend.agents(&profile));
+                app.set_status(format!(
+                    "agent `{key}` removed from the list; its access, if any, stays until you \
+                     revoke it"
+                ));
+            }
+            Ok(false) => app.set_status(format!("no agent `{key}` in the list")),
+            Err(err) => app.set_status(format!("not removed: {err}")),
+        },
         Command::SaveRetention { profile, days } => match backend.save_retention(&profile, days) {
             Ok(()) => {
                 app.retention_saved(&profile, days);
@@ -509,6 +537,18 @@ mod tests {
             self.call(format!("journal {profile}"));
             Ok(Vec::new())
         }
+        fn agents(&self, profile: &str) -> Result<Vec<crate::agents::AgentEntry>, String> {
+            self.call(format!("agents {profile}"));
+            Ok(Vec::new())
+        }
+        fn save_agent_grants(&self, profile: &str, agents: &[String]) -> Result<Saved, String> {
+            self.call(format!("save_agents {profile} {agents:?}"));
+            Ok(Saved::WithoutPrompt)
+        }
+        fn forget_agent(&self, key: &str) -> Result<bool, String> {
+            self.call(format!("forget_agent {key}"));
+            Ok(true)
+        }
         fn prune_journal(&self, profile: &str, _: i64) -> Result<usize, String> {
             self.call(format!("prune {profile}"));
             Ok(3)
@@ -620,6 +660,7 @@ mod tests {
             [
                 "load work",
                 "journal work",
+                "agents work",
                 "save_mailbox work",
                 "delete work"
             ]

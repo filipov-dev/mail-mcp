@@ -307,16 +307,18 @@ pub fn save_header_cache_with(
 }
 
 /// Удаляет профиль вместе со всеми одобрениями: на macOS — прав (`mail-mcp.access`, каталоги
-/// `allow_path`), везде — политики, настроек ящика и кэша. Одобрения удаляются первыми,
-/// даже если их нет: иначе новый профиль с тем же именем получил бы их без запроса. Если
-/// какое-то удалить не удалось, `remove` (секреты и настройки профиля) не вызывается.
+/// `allow_path`), везде — политики, настроек ящика, кэша и прав агентов. Одобрения
+/// удаляются первыми, даже если их нет: иначе новый профиль с тем же именем получил бы их
+/// без запроса. Если какое-то удалить не удалось, `remove` (секреты и настройки профиля) не
+/// вызывается.
 pub fn forget<T>(profile: &str, remove: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let policy = platform_policy_store(BIN, POLICY_KIND)?;
     let account = platform_policy_store(BIN, ACCOUNT_KIND)?;
     let cache = platform_policy_store(BIN, CACHE_KIND)?;
+    let agents = crate::agents::forget_store()?;
     forget_with(
         approval::platform_store(BIN).as_deref(),
-        &[&policy, &account, &cache],
+        &[&policy, &account, &cache, &agents],
         profile,
         remove,
     )

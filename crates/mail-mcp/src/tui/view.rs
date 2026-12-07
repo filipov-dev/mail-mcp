@@ -9,6 +9,7 @@ use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
+use super::agents;
 use super::app::{App, Detail, Focus, Prompt, Tab};
 use super::backend::BIN;
 use super::journal;
@@ -90,7 +91,7 @@ fn key_hints(app: &App) -> &'static str {
             "a add · r replace · ↑↓ scroll · Enter apply to the draft · Esc cancel"
         }
         (None, Focus::Profiles, _) => {
-            "↑↓ profile · → open · n new · D delete · Tab/1-4 tab · F5 reload · q quit"
+            "↑↓ profile · → open · n new · D delete · Tab/1-5 tab · F5 reload · q quit"
         }
         (None, Focus::Details, Tab::Mailbox) => {
             "↑↓ row · Enter change/run · s save mailbox · c check · d remove directory · ← profiles"
@@ -111,6 +112,9 @@ fn key_hints(app: &App) -> &'static str {
         (None, Focus::Details, Tab::Journal) => {
             "↑↓ · t tool · f sender · x clear · g refresh · r retention · p prune · c cache on/off \
              · e erase cache · ← back"
+        }
+        (None, Focus::Details, Tab::Agents) => {
+            "↑↓ agent · Space grant/revoke · x remove record · g refresh · ← back"
         }
         (None, Focus::Details, Tab::Clients) => "↑↓ entry · f repair the entry · ← profiles",
     }
@@ -188,6 +192,7 @@ fn draw_details(frame: &mut Frame<'_>, app: &App, area: Rect) {
         Tab::Mailbox => draw_mailbox(frame, app, detail, content),
         Tab::Rules => draw_rules(frame, app, detail, content),
         Tab::Journal => draw_journal(frame, app, detail, content),
+        Tab::Agents => draw_agents(frame, app, detail, content),
         Tab::Clients => draw_clients(frame, app, detail, content),
     }
 }
@@ -632,6 +637,66 @@ fn draw_journal(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
             );
         }
     }
+}
+
+/// Вкладка Agents: кто подключался и кому выданы права.
+fn draw_agents(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
+    let view = &detail.agents;
+    let [head, list, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(3),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::from(" Profile: ").bold(),
+                Span::from(format!("`{}`", detail.name)),
+                Span::from(format!("   {}", view.summary())),
+            ]),
+            Line::from(" MCP clients that connected as this profile. + is granted access.").dim(),
+        ]),
+        head,
+    );
+    match &view.entries {
+        None => frame.render_widget(Paragraph::new(" Loading…"), list),
+        Some(Err(err)) => frame.render_widget(Paragraph::new(format!(" {err}")).red(), list),
+        Some(Ok(entries)) if entries.is_empty() => frame.render_widget(
+            Paragraph::new(
+                " No agents yet. They appear here when an MCP client starts \
+                 `mail-mcp serve` for this profile.",
+            )
+            .dim(),
+            list,
+        ),
+        Some(Ok(entries)) => {
+            let items: Vec<ListItem<'_>> = entries
+                .iter()
+                .map(|entry| {
+                    let mut line = ListItem::new(agents::entry_line(entry));
+                    if entry.granted {
+                        line = line.green();
+                    } else {
+                        line = line.dim();
+                    }
+                    line
+                })
+                .collect();
+            let mut state = ListState::default().with_selected(Some(view.selected));
+            frame.render_stateful_widget(
+                List::new(items).highlight_style(selected_style(app)),
+                list,
+                &mut state,
+            );
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(agents::footer(&detail.name))
+            .wrap(Wrap { trim: true })
+            .yellow(),
+        footer,
+    );
 }
 
 fn draw_clients(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {

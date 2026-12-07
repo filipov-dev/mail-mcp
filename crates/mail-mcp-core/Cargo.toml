@@ -17,7 +17,7 @@ hmac = "0.12.1"
 jaq-core = "3.1.2"
 jaq-json = { version = "2.0.3", features = ["serde"] }
 jaq-std = "3.0.4"
-mail-api = { version = "0.3.2", path = "../mail-api" }
+mail-api = { version = "0.4.0", path = "../mail-api" }
 rand = "0.10.3"
 # Регулярные выражения в условиях по теме: линейное время проверки, без отката.
 regex = "1.13.2"

@@ -23,8 +23,8 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 dirs = "7.0.0"
 # Имена папок и ящика в кэше — HMAC-SHA256 ключом кэша, а не открытым текстом.
 hmac = "0.12.1"
-mail-api = { version = "0.3.2", path = "../mail-api" }
-mail-mcp-core = { version = "0.3.2", path = "../mail-mcp-core" }
+mail-api = { version = "0.4.0", path = "../mail-api" }
+mail-mcp-core = { version = "0.4.0", path = "../mail-mcp-core" }
 mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.3.2" }
 # TUI (`mail-mcp ui`): та же версия и возможности, что в mcp-kit.
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }

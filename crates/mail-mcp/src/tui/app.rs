@@ -10,6 +10,7 @@ use mail_mcp_core::policy::{Policy, Rule};
 use mcp_kit::registrations::{self, Registration};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::agents::AgentsView;
 use super::backend::{ClientEntry, Clients, ProfileData};
 use super::input::{InputOutcome, SecretText, TextInput};
 use super::journal::JournalView;
@@ -28,17 +29,25 @@ pub enum Tab {
     Mailbox,
     Rules,
     Journal,
+    Agents,
     Clients,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Self::Mailbox, Self::Rules, Self::Journal, Self::Clients];
+    pub const ALL: [Tab; 5] = [
+        Self::Mailbox,
+        Self::Rules,
+        Self::Journal,
+        Self::Agents,
+        Self::Clients,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Mailbox => "Mailbox",
             Self::Rules => "Rules",
             Self::Journal => "Journal",
+            Self::Agents => "Agents",
             Self::Clients => "Clients",
         }
     }
@@ -72,6 +81,8 @@ pub struct Detail {
     pub mailbox: MailboxForm,
     pub policy: PolicyEditor,
     pub journal: JournalView,
+    /// Агенты профиля: кто подключался и кому выданы права.
+    pub agents: AgentsView,
     /// Папки ящика после проверки подключения.
     pub folders: Option<Vec<String>>,
     /// Предпросмотр политики (последние письма папки); решения считаются по черновику
@@ -101,6 +112,7 @@ impl Detail {
             file: data.file,
             notes: data.notes,
             journal: JournalView::default(),
+            agents: AgentsView::default(),
             folders: None,
             preview: None,
             preview_folder: DEFAULT_FOLDER.to_owned(),
@@ -241,6 +253,20 @@ pub enum Command {
         profile: String,
         filter: JournalFilter,
     },
+    /// Перечитать список агентов профиля (`agents.toml` и права).
+    LoadAgents {
+        profile: String,
+    },
+    /// Выдать или отозвать права агентам профиля; расширение — после одобрения владельца.
+    SaveAgents {
+        profile: String,
+        agents: Vec<String>,
+    },
+    /// Удалить запись агента из `agents.toml` (права это не трогает).
+    ForgetAgent {
+        profile: String,
+        key: String,
+    },
     SaveRetention {
         profile: String,
         days: u32,
@@ -311,11 +337,16 @@ pub fn busy_message(command: &Command) -> String {
         Command::DeleteProfile(_) => "deleting…".into(),
         Command::RemoveCredentials(_) => "removing credentials…".into(),
         Command::PruneJournal { .. } => "pruning the journal…".into(),
+        Command::SaveAgents { .. } => {
+            "saving agent access… (new agents ask for Touch ID or your password)".into()
+        }
+        Command::ForgetAgent { .. } => "removing the agent…".into(),
         Command::SaveHeaderCache { .. } => "saving…".into(),
         Command::EraseHeaderCache(_) => "erasing the header cache…".into(),
-        Command::Reload | Command::LoadProfile(_) | Command::LoadJournal { .. } => {
-            "loading…".into()
-        }
+        Command::Reload
+        | Command::LoadProfile(_)
+        | Command::LoadJournal { .. }
+        | Command::LoadAgents { .. } => "loading…".into(),
         Command::SaveRetention { .. } | Command::SaveLogLevel { .. } => "saving…".into(),
         Command::RepairRegistration(_) => "registering again…".into(),
         Command::SaveDirs { .. } => {
@@ -563,6 +594,16 @@ impl App {
         }
     }
 
+    pub fn set_agents(
+        &mut self,
+        name: &str,
+        entries: Result<Vec<crate::agents::AgentEntry>, String>,
+    ) {
+        if let Some(detail) = self.detail_mut(name) {
+            detail.agents.set_entries(entries);
+        }
+    }
+
     /// Профиль удалён.
     pub fn profile_deleted(&mut self, name: &str) -> Option<String> {
         self.profiles.retain(|p| p.name != name);
@@ -587,7 +628,7 @@ impl App {
             KeyCode::BackTab => {
                 return self.switch_tab((self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len());
             }
-            KeyCode::Char(c @ '1'..='4') => return self.switch_tab(usize::from(c as u8 - b'1')),
+            KeyCode::Char(c @ '1'..='5') => return self.switch_tab(usize::from(c as u8 - b'1')),
             KeyCode::F(5) => return Command::Reload,
             _ => {}
         }
@@ -610,15 +651,18 @@ impl App {
 
     fn switch_tab(&mut self, index: usize) -> Command {
         self.tab = Tab::ALL[index.min(Tab::ALL.len() - 1)];
-        self.journal_on_enter()
+        self.tab_on_enter()
     }
 
-    /// Журнал перечитывается при каждом открытии вкладки.
-    fn journal_on_enter(&self) -> Command {
+    /// Журнал и агенты перечитываются при каждом открытии вкладки.
+    fn tab_on_enter(&self) -> Command {
         match (&self.detail, self.tab) {
             (Some(detail), Tab::Journal) => Command::LoadJournal {
                 profile: detail.name.clone(),
                 filter: detail.journal.filter(),
+            },
+            (Some(detail), Tab::Agents) => Command::LoadAgents {
+                profile: detail.name.clone(),
             },
             _ => Command::None,
         }
@@ -638,7 +682,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1),
             KeyCode::Right | KeyCode::Enter if self.detail.is_some() => {
                 self.focus = Focus::Details;
-                self.journal_on_enter()
+                self.tab_on_enter()
             }
             KeyCode::Char('n') => {
                 self.input(
@@ -702,8 +746,64 @@ impl App {
             Tab::Mailbox => self.mailbox_key(key),
             Tab::Rules => self.rules_key(key),
             Tab::Journal => self.journal_key(key),
+            Tab::Agents => self.agents_key(key),
             Tab::Clients => self.clients_key(key),
         }
+    }
+
+    /// Вкладка Agents: `space` выдаёт или отзывает права выбранному агенту, `x` удаляет
+    /// запись из списка, `g` перечитывает.
+    fn agents_key(&mut self, key: KeyEvent) -> Command {
+        let Some(detail) = self.detail.as_ref() else {
+            return Command::None;
+        };
+        let view = &detail.agents;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => return self.agents_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => return self.agents_move(1),
+            KeyCode::Char('g') | KeyCode::Enter => return self.tab_on_enter(),
+            KeyCode::Char(' ') => {
+                let Some(entry) = view.selected_entry().cloned() else {
+                    return Command::None;
+                };
+                let profile = detail.name.clone();
+                let mut grants: Vec<String> = view
+                    .entries
+                    .iter()
+                    .flatten()
+                    .flat_map(|entries| entries.iter())
+                    .filter(|entry| entry.granted)
+                    .map(|entry| entry.key.clone())
+                    .collect();
+                if entry.granted {
+                    grants.retain(|key| key != &entry.key);
+                } else if !grants.contains(&entry.key) {
+                    grants.push(entry.key);
+                }
+                return Command::SaveAgents {
+                    profile,
+                    agents: grants,
+                };
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                let Some(entry) = view.selected_entry().cloned() else {
+                    return Command::None;
+                };
+                return Command::ForgetAgent {
+                    profile: detail.name.clone(),
+                    key: entry.key,
+                };
+            }
+            _ => {}
+        }
+        Command::None
+    }
+
+    fn agents_move(&mut self, delta: isize) -> Command {
+        if let Some(detail) = self.detail.as_mut() {
+            detail.agents.move_selection(delta);
+        }
+        Command::None
     }
 
     fn clients_key(&mut self, key: KeyEvent) -> Command {
@@ -1041,9 +1141,9 @@ impl App {
             KeyCode::Char('x') => {
                 journal.tool.clear();
                 journal.sender.clear();
-                return self.journal_on_enter();
+                return self.tab_on_enter();
             }
-            KeyCode::Char('g') | KeyCode::Enter => return self.journal_on_enter(),
+            KeyCode::Char('g') | KeyCode::Enter => return self.tab_on_enter(),
             KeyCode::Char('r') => {
                 if self.require_saved().is_some() {
                     let days = self
@@ -1323,11 +1423,11 @@ impl App {
             }
             InputPurpose::JournalTool => {
                 detail.journal.tool = text.trim().to_owned();
-                return self.journal_on_enter();
+                return self.tab_on_enter();
             }
             InputPurpose::JournalSender => {
                 detail.journal.sender = text.trim().to_owned();
-                return self.journal_on_enter();
+                return self.tab_on_enter();
             }
             InputPurpose::NewProfile
             | InputPurpose::Secret(_)
