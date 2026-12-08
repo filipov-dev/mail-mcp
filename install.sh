@@ -23,6 +23,10 @@ BIN_NAME="mail-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.4.0 mail-mcp-v0.4.0-macos-universal.tar.gz e4a1c2cc380cbef7c558d861f4d439b83e16d0a295d92d118ed5f81cc2e5a7bf https://github.com/filipov-dev/mail-mcp/releases/download/v0.4.0/mail-mcp-v0.4.0-macos-universal.tar.gz
+v0.4.0 mail-mcp-v0.4.0-linux-x86_64.tar.gz 05ce3f77fffad4414e2c903475c57dba4ca2e8a112f6f86fe75caf74f42de4c1 https://github.com/filipov-dev/mail-mcp/releases/download/v0.4.0/mail-mcp-v0.4.0-linux-x86_64.tar.gz
+v0.4.0 mail-mcp-v0.4.0-linux-aarch64.tar.gz df8aaf5df45caed31aef855159e7f8ae11871306d42a6eedae1b135d691734cb https://github.com/filipov-dev/mail-mcp/releases/download/v0.4.0/mail-mcp-v0.4.0-linux-aarch64.tar.gz
+v0.4.0 SHA256SUMS - https://github.com/filipov-dev/mail-mcp/releases/download/v0.4.0/SHA256SUMS
 v0.3.2 mail-mcp-v0.3.2-macos-universal.tar.gz 2f2faa51d90434272be7d51c692c9c256ddde49be9735da91ca1928cd9dc0085 https://github.com/filipov-dev/mail-mcp/releases/download/v0.3.2/mail-mcp-v0.3.2-macos-universal.tar.gz
 v0.3.2 mail-mcp-v0.3.2-linux-x86_64.tar.gz 011a4f3e2fc47d450e202ccb82380340028227881988e45d6f37d4c402215381 https://github.com/filipov-dev/mail-mcp/releases/download/v0.3.2/mail-mcp-v0.3.2-linux-x86_64.tar.gz
 v0.3.2 mail-mcp-v0.3.2-linux-aarch64.tar.gz 71a41a0abc94e8b6876a4c0d2a6f0f83a84e23d2361462c597078892e251fcdd https://github.com/filipov-dev/mail-mcp/releases/download/v0.3.2/mail-mcp-v0.3.2-linux-aarch64.tar.gz
