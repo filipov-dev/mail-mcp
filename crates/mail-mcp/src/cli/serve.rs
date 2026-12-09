@@ -63,24 +63,36 @@ pub struct ServeArgs {
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
-    let setup = load_setup(&args.profile)?;
-    // Ворота доступа: агент без выданных прав получает только `access_status` и не увидит
-    // ни одного инструмента ящика. Windows без детекции — без ворот.
-    #[cfg(unix)]
-    if let Some(gate) = access_gate(&args.profile) {
-        tracing::info!(
-            profile = %args.profile,
-            agent = %gate.agent_key(),
-            "starting without mailbox tools: the agent has no access yet"
-        );
-        let running = gate
-            .serve(stdio())
-            .await
-            .context("MCP initialization over stdio failed")?;
-        running.waiting().await.context("MCP server task failed")?;
-        return Ok(());
+    // Доступ определяется до сборки сервера: от связки агента зависит группа правил.
+    let access = resolve_access(&args.profile);
+    #[cfg_attr(windows, allow(unused_variables))]
+    let group = match &access {
+        #[cfg(unix)]
+        Access::Gate(_) => crate::groups::DEFAULT_GROUP.to_owned(),
+        Access::Allowed(group) => group.clone(),
+    };
+    let setup = load_setup(&args.profile, &group)?;
+    match access {
+        Access::Allowed(group) => {
+            tracing::info!(profile = %args.profile, group = %group, "starting the mail MCP server");
+        }
+        // Ворота доступа: агент без связки получает только `access_status` и не увидит
+        // ни одного инструмента ящика.
+        #[cfg(unix)]
+        Access::Gate(gate) => {
+            tracing::info!(
+                profile = %args.profile,
+                agent = %gate.agent_key(),
+                "starting without mailbox tools: the agent has no access yet"
+            );
+            let running = gate
+                .serve(stdio())
+                .await
+                .context("MCP initialization over stdio failed")?;
+            running.waiting().await.context("MCP server task failed")?;
+            return Ok(());
+        }
     }
-    tracing::info!(profile = %args.profile, "starting the mail MCP server");
     let running = setup
         .server()
         .serve(stdio())
@@ -90,35 +102,49 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Определяет агента, записывает подключение в список агентов и возвращает ворота, если
-/// прав у агента нет.
-///
-/// Хранилище прав не читается — ворота закрыты (как у политики: сбой не открывает
-/// доступ).
+/// Доступ агента: ворота или группа правил его связки. На Windows детекции нет —
+/// ворота не ставятся, письма режет политика (docs/security.md).
+enum Access {
+    /// Имя группы правил связки агента.
+    Allowed(String),
+    /// Ворота: агент без связки (детекция есть только на unix).
+    #[cfg(unix)]
+    Gate(GateServer),
+}
+
+#[cfg(windows)]
+fn resolve_access(_profile: &str) -> Access {
+    Access::Allowed(crate::groups::DEFAULT_GROUP.to_owned())
+}
+
+/// Определяет агента, записывает подключение в список агентов и решает: ворота или
+/// группа его связки. Хранилище связок не читается — ворота (сбой не открывает доступ).
 #[cfg(unix)]
-fn access_gate(profile: &str) -> Option<GateServer> {
+fn resolve_access(profile: &str) -> Access {
     let agent = crate::agent::detect();
-    let granted = match crate::agents::load_agents(profile) {
-        Ok(agents) => agents,
+    let bound = match crate::agents::bound_group(profile, &agent.key) {
+        Ok(bound) => bound,
         Err(err) => {
+            // Логи ещё не включены: предупреждение только в stderr.
             let warning = crate::agents::load_agents_warning(profile, &err);
             eprintln!("{BIN}: {warning}");
-            tracing::warn!("{warning}");
-            Vec::new()
+            None
         }
     };
     record_agent(&agent);
-    if granted.contains(&agent.key) {
-        return None;
+    match bound {
+        Some(group) => Access::Allowed(group),
+        None => {
+            let warning = format!(
+                "the agent `{}` is not bound to a group for profile `{profile}`; the server \
+                 starts with `access_status` only, the owner grants access in `{BIN} ui` (the \
+                 Agents tab)",
+                agent.key
+            );
+            eprintln!("{BIN}: {warning}");
+            Access::Gate(GateServer::new(BIN, profile, agent))
+        }
     }
-    let warning = format!(
-        "the agent `{}` is not granted access to profile `{profile}`; the server starts with \
-         `access_status` only, the owner grants access in `{BIN} ui` (the Agents tab)",
-        agent.key
-    );
-    eprintln!("{BIN}: {warning}");
-    tracing::warn!("{warning}");
-    Some(GateServer::new(BIN, profile, agent))
 }
 
 /// Пишет подключение в `agents.toml`, чтобы владелец увидел агента в TUI. Человеческий
@@ -143,15 +169,22 @@ fn record_agent(agent: &crate::agent::Identity) {
 }
 
 /// Включает логи с уровнем из профиля, собирает сервер профиля с системными хранилищами и
-/// печатает предупреждения в stderr. Общая часть `serve` и `call`.
-pub fn load_setup(profile: &str) -> anyhow::Result<Setup> {
+/// печатает предупреждения в stderr. Общая часть `serve` и `call`; `group` — имя группы
+/// правил ([`crate::groups::DEFAULT_GROUP`] у `call`, связка агента у `serve`).
+pub fn load_setup(profile: &str, group: &str) -> anyhow::Result<Setup> {
     let repo = ProfileRepo::open_default()?;
     // Профиля нет или файл не читается — логи по умолчанию; об этом предупредит `Setup::load`.
     let saved = repo.get(profile).ok().flatten();
     init_logging(saved.as_ref().and_then(|saved| saved.log_level.as_deref()))
         .with_context(|| format!("profile `{profile}` is invalid; fix it in `{BIN} ui`"))?;
     let approvals = approval::platform_store(BIN);
-    let setup = Setup::load(profile, &repo, approvals.as_deref(), &Sources::system())?;
+    let setup = Setup::load(
+        profile,
+        group,
+        &repo,
+        approvals.as_deref(),
+        &Sources::system(),
+    )?;
     for warning in &setup.warnings {
         eprintln!("{BIN}: {warning}");
     }

@@ -19,6 +19,7 @@ use mail_mcp_core::journal::{FileJournal, Journal as _, JournalEntry, JournalFil
 use mail_mcp_core::policy::{MessageText, Policy};
 use mail_mcp_core::server::DEFAULT_MAX_MESSAGE_BYTES;
 use mcp_kit::approval;
+use mcp_kit::approval::policy::PolicyStore as _;
 use mcp_kit::registrations::{self, ConfigPaths, Registration};
 
 use super::input::SecretText;
@@ -26,7 +27,7 @@ use super::mailbox::Credentials;
 use super::marks::thread_searches;
 use super::preview::{self, PreviewData, PreviewMessage};
 use crate::agents::AgentEntry;
-use crate::approved::{self, LoadedValue, Saved};
+use crate::approved::{self, Saved};
 use crate::clients::claude::SystemRunner;
 use crate::clients::repair::{self, Place};
 use crate::clients::{IDENTITY, codex};
@@ -49,7 +50,7 @@ pub struct ProfileData {
     /// Замечания о настройках ящика (не одобрены, расходятся, не читаются).
     pub notes: Vec<String>,
     pub credentials: Credentials,
-    pub policy: LoadedValue<Policy>,
+
     /// Каталоги `allow_path` не одобрены (macOS) или одобрение не читается.
     pub dirs_note: Option<String>,
     /// Одобрен ли кэш заголовков; `None` — одобрение не читается.
@@ -95,14 +96,35 @@ pub trait Backend {
     fn remove_credentials(&self, profile: &str) -> Result<(), String>;
     /// Удаляет профиль: сначала одобрения, затем секреты, кэш и запись `profiles.toml`.
     fn delete_profile(&self, profile: &str) -> Result<(), String>;
-    /// Сохраняет политику; расширение — после одобрения владельца.
-    fn save_policy(&self, profile: &str, policy: &Policy) -> Result<Saved, String>;
+    /// Сохраняет правила группы: режим и правила — в группу, отметки — на профиль
+    /// ([`crate::approved`]); каждое расширение — после одобрения владельца.
+    fn save_group_policy(
+        &self,
+        profile: &str,
+        group: &str,
+        policy: &Policy,
+    ) -> Result<(Saved, Saved), String>;
+    /// Одобренные правила группы вместе с отметками профиля (для редактора);
+    /// `None` — правил ещё нет (группа пустая).
+    fn load_group(&self, profile: &str, group: &str) -> Result<Option<Policy>, String>;
+    /// Имена групп из манифеста с признаком «правила сохранены».
+    fn groups(&self) -> Result<Vec<(String, bool)>, String>;
+    /// Добавляет группу в манифест (правила сохранит редактор).
+    fn add_group(&self, name: &str) -> Result<(), String>;
+    /// Удаляет группу: манифест и правила; запрещено, пока на неё ссылаются связки.
+    fn delete_group(&self, name: &str) -> Result<(), String>;
+    /// Миграция доступа 0.4 → 0.5 (идемпотентна): группа default, связки.
+    fn migrate_access(&self, profile: &str) -> Result<String, String>;
     fn journal(&self, profile: &str, filter: &JournalFilter) -> Result<Vec<JournalEntry>, String>;
     /// Агенты профиля: записи `agents.toml` и допущенные из системного хранилища
     /// ([`crate::agents::entries`]).
     fn agents(&self, profile: &str) -> Result<Vec<AgentEntry>, String>;
-    /// Выдаёт или отзывает права агентам; расширение — после одобрения владельца.
-    fn save_agent_grants(&self, profile: &str, agents: &[String]) -> Result<Saved, String>;
+    /// Сохраняет связки агентов с группами; расширение — после одобрения владельца.
+    fn save_agent_grants(
+        &self,
+        profile: &str,
+        bindings: &[crate::agents::Binding],
+    ) -> Result<Saved, String>;
     /// Удаляет запись агента из `agents.toml`; права не трогает.
     fn forget_agent(&self, key: &str) -> Result<bool, String>;
     /// Удаляет записи журнала старше `before` (секунды Unix).
@@ -285,7 +307,6 @@ impl Backend for SystemBackend {
             unapproved_account,
             notes,
             credentials,
-            policy: approved::load_policy(profile),
             dirs_note,
             header_cache_approved: approved::load_header_cache(profile).ok(),
         }
@@ -318,8 +339,117 @@ impl Backend for SystemBackend {
             .map_err(chain)
     }
 
-    fn save_policy(&self, profile: &str, policy: &Policy) -> Result<Saved, String> {
-        approved::save_policy(profile, policy).map_err(chain)
+    fn save_group_policy(
+        &self,
+        profile: &str,
+        group: &str,
+        policy: &Policy,
+    ) -> Result<(Saved, Saved), String> {
+        crate::groups::validate_group_name(group).map_err(chain)?;
+        // Правила — в группу (без отметок), отметки — на профиль: два одобрения.
+        let rules = approved::save_group_policy(
+            group,
+            &Policy {
+                marks: Vec::new(),
+                ..policy.clone()
+            },
+        )
+        .map_err(chain)?;
+        let marks = approved::save_marks(profile, policy.marks.clone()).map_err(chain)?;
+        Ok((rules, marks))
+    }
+
+    fn load_group(&self, profile: &str, group: &str) -> Result<Option<Policy>, String> {
+        crate::groups::validate_group_name(group).map_err(chain)?;
+        let rules = approved::load_group_policy(group).map_err(chain)?;
+        let marks = approved::load_marks(profile).map_err(chain)?;
+        Ok(rules.map(|mut policy| {
+            policy.marks = marks;
+            policy
+        }))
+    }
+
+    fn groups(&self) -> Result<Vec<(String, bool)>, String> {
+        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let names: Vec<(String, bool)> = registry
+            .list()
+            .map_err(chain)?
+            .into_keys()
+            .map(|name| {
+                let saved = approved::load_group_policy(&name).ok().flatten().is_some();
+                (name, saved)
+            })
+            .collect();
+        Ok(names)
+    }
+
+    fn add_group(&self, name: &str) -> Result<(), String> {
+        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|span| span.as_secs())
+            .unwrap_or(0);
+        registry.add(name, now).map(|_| ()).map_err(chain)
+    }
+
+    fn delete_group(&self, name: &str) -> Result<(), String> {
+        // Группу нельзя удалить, пока на неё ссылаются связки любого профиля.
+        let repo = self.repo.clone();
+        let profiles = repo.list().map_err(chain)?.into_keys();
+        let bindings_store = crate::agents::forget_store().map_err(chain)?;
+        for profile in profiles {
+            for binding in
+                crate::agents::load_bindings_with(&bindings_store, &profile).map_err(chain)?
+            {
+                if binding.group == name {
+                    return Err(format!(
+                        "the group `{name}` is used by the agent `{}` of profile `{profile}`; \
+                         unbind it first",
+                        binding.agent
+                    ));
+                }
+            }
+        }
+        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        registry.forget(name).map_err(chain)?;
+        let store = crate::groups::policy_store().map_err(chain)?;
+        store.remove(name).map_err(text)
+    }
+
+    fn migrate_access(&self, profile: &str) -> Result<String, String> {
+        let agents_store = crate::agents::forget_store().map_err(text)?;
+        let policy_store =
+            approval::policy::platform_policy_store(approved::BIN, approved::POLICY_KIND)
+                .map_err(text)?;
+        let group_store = crate::groups::policy_store().map_err(text)?;
+        let marks_store = approved::marks_store().map_err(text)?;
+        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let presence = mcp_kit::approval::platform_presence();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|span| span.as_secs())
+            .unwrap_or(0);
+        let stores = crate::migrate::Stores {
+            agents_store: &agents_store,
+            policy_store: &policy_store,
+            group_store: &group_store,
+            marks_store: &marks_store,
+        };
+        match crate::migrate::run(&stores, &registry, presence.as_deref(), profile, now)
+            .map_err(chain)?
+        {
+            crate::migrate::Outcome::Done => Ok("access is up to date".into()),
+            crate::migrate::Outcome::Nothing => Ok("nothing to migrate".into()),
+            crate::migrate::Outcome::Migrated(saved) => Ok(match saved {
+                Saved::AfterPrompt => {
+                    "migrated: the group `default` holds the old rules, agents are bound to it"
+                        .to_owned()
+                }
+                Saved::WithoutPrompt => {
+                    "migrated: the group `default` holds the old rules".to_owned()
+                }
+            }),
+        }
     }
 
     fn journal(&self, profile: &str, filter: &JournalFilter) -> Result<Vec<JournalEntry>, String> {
@@ -333,8 +463,12 @@ impl Backend for SystemBackend {
         crate::agents::entries(&registry, &store, profile).map_err(chain)
     }
 
-    fn save_agent_grants(&self, profile: &str, agents: &[String]) -> Result<Saved, String> {
-        crate::agents::save_agents(profile, agents.to_vec()).map_err(chain)
+    fn save_agent_grants(
+        &self,
+        profile: &str,
+        bindings: &[crate::agents::Binding],
+    ) -> Result<Saved, String> {
+        crate::agents::save_bindings(profile, bindings.to_vec()).map_err(chain)
     }
 
     fn forget_agent(&self, key: &str) -> Result<bool, String> {

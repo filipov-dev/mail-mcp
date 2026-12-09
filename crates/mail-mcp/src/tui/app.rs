@@ -27,28 +27,20 @@ use crate::profiles::{MAX_JOURNAL_RETENTION_DAYS, Profile};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Mailbox,
-    Rules,
-    Journal,
+    Groups,
     Agents,
-    Clients,
+    Journal,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
-        Self::Mailbox,
-        Self::Rules,
-        Self::Journal,
-        Self::Agents,
-        Self::Clients,
-    ];
+    pub const ALL: [Tab; 4] = [Self::Mailbox, Self::Groups, Self::Agents, Self::Journal];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Mailbox => "Mailbox",
-            Self::Rules => "Rules",
+            Self::Groups => "Groups",
             Self::Journal => "Journal",
             Self::Agents => "Agents",
-            Self::Clients => "Clients",
         }
     }
 
@@ -108,7 +100,8 @@ impl Detail {
         Self {
             name: name.to_owned(),
             mailbox,
-            policy: PolicyEditor::new(data.policy.value, data.policy.warning),
+            // Правила группы загружаются при входе на вкладку Groups (tab_on_enter).
+            policy: PolicyEditor::new(Policy::default(), None),
             file: data.file,
             notes: data.notes,
             journal: JournalView::default(),
@@ -168,6 +161,8 @@ pub enum InputPurpose {
     ExportRules,
     /// Файл для импорта правил.
     ImportRules,
+    /// Имя новой группы правил.
+    NewGroup,
 }
 
 /// Действие после подтверждения.
@@ -184,6 +179,8 @@ pub enum ConfirmAction {
     },
     EraseHeaderCache(String),
     RepairRegistration(Box<Registration>),
+    /// Удалить группу правил (если на неё не ссылаются связки).
+    DeleteGroup(String),
     /// Перейти к профилю с этим номером, отбросив черновики.
     DiscardAndSelect(usize),
     DiscardAndQuit,
@@ -245,22 +242,34 @@ pub enum Command {
         profile: String,
         account: AccountConfig,
     },
-    SavePolicy {
+    /// Сохраняет правила группы (режим и правила — в группу, отметки — на профиль);
+    /// каждое расширение — после одобрения владельца.
+    SaveGroupPolicy {
         profile: String,
+        group: String,
         policy: Policy,
+    },
+    /// Миграция доступа 0.4 → 0.5, затем группы и агенты перечитываются.
+    MigrateAccess {
+        profile: String,
+    },
+    /// Добавить группу в манифест; правила сохранит редактор.
+    AddGroup {
+        name: String,
+    },
+    /// Удалить пустую от связок группу.
+    DeleteGroup {
+        name: String,
     },
     LoadJournal {
         profile: String,
         filter: JournalFilter,
     },
-    /// Перечитать список агентов профиля (`agents.toml` и права).
-    LoadAgents {
-        profile: String,
-    },
-    /// Выдать или отозвать права агентам профиля; расширение — после одобрения владельца.
+    /// Выдать или отозвать доступ: связки агентов с группами; расширение — после
+    /// одобрения владельца.
     SaveAgents {
         profile: String,
-        agents: Vec<String>,
+        bindings: Vec<crate::agents::Binding>,
     },
     /// Удалить запись агента из `agents.toml` (права это не трогает).
     ForgetAgent {
@@ -328,9 +337,14 @@ pub fn busy_message(command: &Command) -> String {
         Command::SaveMailbox { .. } => {
             "saving the mailbox… (approve with Touch ID or your password)".into()
         }
-        Command::SavePolicy { .. } => {
+        Command::SaveGroupPolicy { .. } => {
             "saving the rules… (wider access asks for Touch ID or your password)".into()
         }
+        Command::MigrateAccess { .. } => "loading…".into(),
+        Command::Reload | Command::LoadProfile(_) | Command::LoadJournal { .. } => {
+            "loading…".into()
+        }
+        Command::AddGroup { .. } | Command::DeleteGroup { .. } => "saving…".into(),
         Command::SetSecret { kind, .. } => format!("saving the {}…", kind.description()),
         Command::CheckConnection { .. } => "connecting to the IMAP server…".into(),
         Command::SignIn { .. } => "starting the browser sign-in…".into(),
@@ -343,10 +357,6 @@ pub fn busy_message(command: &Command) -> String {
         Command::ForgetAgent { .. } => "removing the agent…".into(),
         Command::SaveHeaderCache { .. } => "saving…".into(),
         Command::EraseHeaderCache(_) => "erasing the header cache…".into(),
-        Command::Reload
-        | Command::LoadProfile(_)
-        | Command::LoadJournal { .. }
-        | Command::LoadAgents { .. } => "loading…".into(),
         Command::SaveRetention { .. } | Command::SaveLogLevel { .. } => "saving…".into(),
         Command::RepairRegistration(_) => "registering again…".into(),
         Command::SaveDirs { .. } => {
@@ -370,10 +380,47 @@ pub fn saved_message(what: &str, saved: Saved) -> String {
     }
 }
 
+/// Состояние списка групп на вкладке Groups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupsUI {
+    /// `None` — ещё не загружено.
+    pub names: Option<Result<Vec<(String, bool)>, String>>,
+    pub selected: usize,
+}
+
+impl GroupsUI {
+    pub fn set_names(&mut self, names: Result<Vec<(String, bool)>, String>) {
+        self.names = Some(names);
+        self.selected = self.selected.min(self.len().saturating_sub(1));
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.names {
+            Some(Ok(names)) => names.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        self.selected = self.selected.saturating_add_signed(delta);
+        self.selected = self.selected.min(self.len().saturating_sub(1));
+    }
+
+    /// Выбранная группа; без групп — группа по умолчанию.
+    pub fn selected_name(&self) -> Option<String> {
+        match &self.names {
+            Some(Ok(names)) => names.get(self.selected).map(|(name, _)| name.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Состояние TUI.
 #[derive(Debug)]
 pub struct App {
     pub profiles: Vec<ProfileItem>,
+    /// Группы правил: имена из манифеста с признаком «правила сохранены».
+    pub groups: GroupsUI,
     pub load_error: Option<String>,
     pub selected: usize,
     pub tab: Tab,
@@ -398,6 +445,7 @@ impl App {
     pub fn new() -> Self {
         Self {
             profiles: Vec::new(),
+            groups: GroupsUI::default(),
             load_error: None,
             selected: 0,
             tab: Tab::Mailbox,
@@ -604,6 +652,28 @@ impl App {
         }
     }
 
+    pub fn set_groups(&mut self, names: Result<Vec<(String, bool)>, String>) {
+        self.groups.set_names(names);
+    }
+
+    /// Черновик правил выбранной группы загружен (правила группы + отметки профиля).
+    pub fn set_group_editor(&mut self, name: &str, policy: Result<Option<Policy>, String>) {
+        if self.current_name() != Some(name) {
+            return;
+        }
+        let Some(detail) = self.detail.as_mut() else {
+            return;
+        };
+        match policy {
+            Ok(policy) => {
+                detail.policy = PolicyEditor::new(policy.unwrap_or_default(), None);
+            }
+            Err(err) => {
+                detail.policy = PolicyEditor::new(Policy::default(), Some(err));
+            }
+        }
+    }
+
     /// Профиль удалён.
     pub fn profile_deleted(&mut self, name: &str) -> Option<String> {
         self.profiles.retain(|p| p.name != name);
@@ -628,7 +698,7 @@ impl App {
             KeyCode::BackTab => {
                 return self.switch_tab((self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len());
             }
-            KeyCode::Char(c @ '1'..='5') => return self.switch_tab(usize::from(c as u8 - b'1')),
+            KeyCode::Char(c @ '1'..='4') => return self.switch_tab(usize::from(c as u8 - b'1')),
             KeyCode::F(5) => return Command::Reload,
             _ => {}
         }
@@ -654,14 +724,15 @@ impl App {
         self.tab_on_enter()
     }
 
-    /// Журнал и агенты перечитываются при каждом открытии вкладки.
+    /// Журнал, группы и агенты перечитываются при каждом открытии вкладки; перед ними
+    /// выполняется миграция доступа.
     fn tab_on_enter(&self) -> Command {
         match (&self.detail, self.tab) {
             (Some(detail), Tab::Journal) => Command::LoadJournal {
                 profile: detail.name.clone(),
                 filter: detail.journal.filter(),
             },
-            (Some(detail), Tab::Agents) => Command::LoadAgents {
+            (Some(detail), Tab::Groups) | (Some(detail), Tab::Agents) => Command::MigrateAccess {
                 profile: detail.name.clone(),
             },
             _ => Command::None,
@@ -737,17 +808,16 @@ impl App {
             self.focus = Focus::Profiles;
             return Command::None;
         };
-        let at_top = !(self.tab == Tab::Rules && !matches!(detail.policy.view, View::List { .. }));
+        let at_top = !(self.tab == Tab::Groups && !matches!(detail.policy.view, View::List { .. }));
         if at_top && matches!(key.code, KeyCode::Esc | KeyCode::Left) {
             self.focus = Focus::Profiles;
             return Command::None;
         }
         match self.tab {
             Tab::Mailbox => self.mailbox_key(key),
-            Tab::Rules => self.rules_key(key),
-            Tab::Journal => self.journal_key(key),
+            Tab::Groups => self.groups_key(key),
             Tab::Agents => self.agents_key(key),
-            Tab::Clients => self.clients_key(key),
+            Tab::Journal => self.journal_key(key),
         }
     }
 
@@ -767,23 +837,28 @@ impl App {
                     return Command::None;
                 };
                 let profile = detail.name.clone();
-                let mut grants: Vec<String> = view
+                let mut bindings: Vec<crate::agents::Binding> = view
                     .entries
                     .iter()
                     .flatten()
                     .flat_map(|entries| entries.iter())
-                    .filter(|entry| entry.granted)
-                    .map(|entry| entry.key.clone())
+                    .filter_map(|entry| {
+                        entry.group.clone().map(|group| crate::agents::Binding {
+                            agent: entry.key.clone(),
+                            group,
+                        })
+                    })
                     .collect();
-                if entry.granted {
-                    grants.retain(|key| key != &entry.key);
-                } else if !grants.contains(&entry.key) {
-                    grants.push(entry.key);
+                if entry.group.is_some() {
+                    bindings.retain(|binding| binding.agent != entry.key);
+                } else {
+                    // Связка с группой по умолчанию; выбрать другую группу можно потом.
+                    bindings.push(crate::agents::Binding {
+                        agent: entry.key.clone(),
+                        group: crate::groups::DEFAULT_GROUP.to_owned(),
+                    });
                 }
-                return Command::SaveAgents {
-                    profile,
-                    agents: grants,
-                };
+                return Command::SaveAgents { profile, bindings };
             }
             KeyCode::Char('x') | KeyCode::Delete => {
                 let Some(entry) = view.selected_entry().cloned() else {
@@ -794,6 +869,31 @@ impl App {
                     key: entry.key,
                 };
             }
+            // Ремонт следующей проблемной регистрации этого профиля (или сироты).
+            KeyCode::Char('f') => {
+                let profile = detail.name.clone();
+                let problematic: Vec<_> = self
+                    .client_entries()
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.registration.serve.profile == profile
+                            || !self
+                                .profiles
+                                .iter()
+                                .any(|p| p.name == entry.registration.serve.profile)
+                    })
+                    .filter(|entry| !registrations::check(&entry.registration).is_empty())
+                    .cloned()
+                    .collect();
+                if problematic.is_empty() {
+                    self.set_status("no registrations to repair");
+                    return Command::None;
+                }
+                let entry = &problematic[self.client_selected % problematic.len()];
+                self.client_selected = self.client_selected.wrapping_add(1);
+                let entry = entry.clone();
+                self.repair_client(Some(entry));
+            }
             _ => {}
         }
         Command::None
@@ -802,22 +902,6 @@ impl App {
     fn agents_move(&mut self, delta: isize) -> Command {
         if let Some(detail) = self.detail.as_mut() {
             detail.agents.move_selection(delta);
-        }
-        Command::None
-    }
-
-    fn clients_key(&mut self, key: KeyEvent) -> Command {
-        let entries = self.client_entries();
-        let last = entries.len().saturating_sub(1);
-        let selected = self.client_selected.min(last);
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.client_selected = selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.client_selected = (selected + 1).min(last),
-            KeyCode::Char('f') => {
-                let entry = entries.get(selected).map(|entry| (*entry).clone());
-                self.repair_client(entry);
-            }
-            _ => {}
         }
         Command::None
     }
@@ -1041,6 +1125,37 @@ impl App {
         Command::SignIn { profile, account }
     }
 
+    fn groups_key(&mut self, key: KeyEvent) -> Command {
+        // Навигация по группам — над редактором правил выбранной группы.
+        match key.code {
+            KeyCode::Char('[') | KeyCode::Char('{') => return self.switch_group(-1),
+            KeyCode::Char(']') | KeyCode::Char('}') => return self.switch_group(1),
+            KeyCode::Char('n') => {
+                let input = TextInput::new("new group name", "");
+                self.input(InputPurpose::NewGroup, input);
+                return Command::None;
+            }
+            KeyCode::Char('D') => {
+                let Some(name) = self.groups.selected_name() else {
+                    return Command::None;
+                };
+                self.confirm(
+                    vec![
+                        format!("Delete group `{name}`?"),
+                        "Its rules are deleted too. Agents bound to it lose access until you \
+                         bind them to another group."
+                            .into(),
+                        "(y/n)".into(),
+                    ],
+                    ConfirmAction::DeleteGroup(name),
+                );
+                return Command::None;
+            }
+            _ => {}
+        }
+        self.rules_key(key)
+    }
+
     fn rules_key(&mut self, key: KeyEvent) -> Command {
         if key.code == KeyCode::Char('v') {
             return self.open_preview();
@@ -1111,12 +1226,40 @@ impl App {
         let Some(detail) = self.detail.as_ref() else {
             return Command::None;
         };
+        let Some(group) = self.groups.selected_name() else {
+            self.set_status("no groups yet: press n to create one");
+            return Command::None;
+        };
         match detail.policy.ready_to_save() {
-            Ok(policy) => Command::SavePolicy { profile, policy },
+            Ok(policy) => Command::SaveGroupPolicy {
+                profile,
+                group,
+                policy,
+            },
             Err(err) => {
                 self.set_status(err);
                 Command::None
             }
+        }
+    }
+
+    /// Сменить выбранную группу правил и перечитать её черновик.
+    fn switch_group(&mut self, delta: isize) -> Command {
+        self.groups.move_selection(delta);
+        self.group_on_enter()
+    }
+
+    /// Черновик выбранной группы перечитывается при каждом открытии вкладки и смене
+    /// группы; заодно выполняется миграция доступа 0.4 → 0.5.
+    fn group_on_enter(&self) -> Command {
+        match (&self.detail, self.tab) {
+            (Some(detail), Tab::Groups) => Command::MigrateAccess {
+                profile: detail.name.clone(),
+            },
+            (Some(detail), Tab::Agents) => Command::MigrateAccess {
+                profile: detail.name.clone(),
+            },
+            _ => Command::None,
         }
     }
 
@@ -1370,6 +1513,14 @@ impl App {
     fn submit(&mut self, purpose: InputPurpose, mut input: TextInput) -> Command {
         match purpose {
             InputPurpose::NewProfile => return self.new_profile(input.value().trim()),
+            InputPurpose::NewGroup => {
+                let name = input.value().trim().to_owned();
+                if let Err(err) = crate::groups::validate_group_name(&name) {
+                    self.set_status(err.to_string());
+                    return Command::None;
+                }
+                return Command::AddGroup { name };
+            }
             InputPurpose::Secret(kind) => {
                 let value = input.take_secret();
                 let Some(profile) = self.require_saved() else {
@@ -1429,7 +1580,8 @@ impl App {
                 detail.journal.sender = text.trim().to_owned();
                 return self.tab_on_enter();
             }
-            InputPurpose::NewProfile
+            InputPurpose::NewGroup
+            | InputPurpose::NewProfile
             | InputPurpose::Secret(_)
             | InputPurpose::Retention
             | InputPurpose::LogLevel
@@ -1503,6 +1655,7 @@ impl App {
     fn confirmed(&mut self, action: ConfirmAction) -> Command {
         match action {
             ConfirmAction::DeleteProfile(name) => Command::DeleteProfile(name),
+            ConfirmAction::DeleteGroup(name) => Command::DeleteGroup { name },
             ConfirmAction::RemoveCredentials(name) => Command::RemoveCredentials(name),
             ConfirmAction::PruneJournal { profile, days } => {
                 Command::PruneJournal { profile, days }
@@ -1535,7 +1688,6 @@ pub(crate) mod tests {
 
     use super::super::mailbox::Credentials;
     use super::*;
-    use crate::approved::LoadedValue;
 
     pub(crate) fn data(account: Option<AccountConfig>) -> ProfileData {
         ProfileData {
@@ -1544,10 +1696,6 @@ pub(crate) mod tests {
             notes: Vec::new(),
             unapproved_account: None,
             credentials: Credentials::default(),
-            policy: LoadedValue {
-                value: Policy::default(),
-                warning: None,
-            },
             dirs_note: None,
             header_cache_approved: Some(false),
         }
@@ -1707,7 +1855,8 @@ pub(crate) mod tests {
     #[test]
     fn switching_profiles_with_unsaved_rules_asks_first() {
         let mut app = app_with(&["home", "work"]);
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
+        app.groups.set_names(Ok(vec![("default".into(), true)]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Char('a')));
         assert!(app.is_dirty());
@@ -1728,7 +1877,8 @@ pub(crate) mod tests {
     #[test]
     fn allow_all_is_confirmed_then_saved() {
         let mut app = app_with(&["work"]);
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
+        app.groups.set_names(Ok(vec![("default".into(), true)]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Enter));
         let Some(Prompt::Confirm { lines, .. }) = &app.prompt else {
@@ -1736,7 +1886,11 @@ pub(crate) mod tests {
         };
         assert!(lines.iter().any(|l| l.contains("EVERY message")));
         app.handle_key(key(KeyCode::Char('y')));
-        let Command::SavePolicy { profile, policy } = app.handle_key(key(KeyCode::Char('s')))
+        let Command::SaveGroupPolicy {
+            profile,
+            group: _,
+            policy,
+        } = app.handle_key(key(KeyCode::Char('s')))
         else {
             panic!("{}", app.status);
         };
@@ -1748,7 +1902,8 @@ pub(crate) mod tests {
     #[test]
     fn invalid_rules_are_not_saved() {
         let mut app = app_with(&["work"]);
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
+        app.groups.set_names(Ok(vec![("default".into(), true)]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Char('a')));
         assert_eq!(app.handle_key(key(KeyCode::Char('s'))), Command::None);
@@ -1767,7 +1922,8 @@ pub(crate) mod tests {
             "work",
             Ok(("ok".into(), vec!["INBOX".into(), "Work".into()])),
         );
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
+        app.groups.set_names(Ok(vec![("default".into(), true)]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Char('a'))); // правило
         app.handle_key(key(KeyCode::Char('a'))); // условие
@@ -1785,7 +1941,7 @@ pub(crate) mod tests {
     fn journal_filters_and_retention() {
         let mut app = app_with(&["work"]);
         app.focus = Focus::Details;
-        let Command::LoadJournal { filter, .. } = app.handle_key(key(KeyCode::Char('3'))) else {
+        let Command::LoadJournal { filter, .. } = app.handle_key(key(KeyCode::Char('4'))) else {
             panic!();
         };
         assert_eq!(filter.tool, None);
@@ -1821,7 +1977,7 @@ pub(crate) mod tests {
     fn header_cache_toggle_and_erase() {
         let mut app = app_with(&["work"]);
         app.focus = Focus::Details;
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('4')));
         assert_eq!(
             app.handle_key(key(KeyCode::Char('c'))),
             Command::SaveHeaderCache {
@@ -1876,7 +2032,8 @@ pub(crate) mod tests {
     fn quit_with_unsaved_changes_asks_first() {
         let mut app = app_with(&["work"]);
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Command::Quit);
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
+        app.groups.set_names(Ok(vec![("default".into(), true)]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Char('a')));
         app.handle_key(key(KeyCode::Esc));
@@ -1991,7 +2148,7 @@ pub(crate) mod tests {
         // Ни проверки подключения, ни входа, ни предпросмотра.
         assert_eq!(app.handle_key(key(KeyCode::Char('c'))), Command::None);
         assert!(app.status.contains("not approved"), "{}", app.status);
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         assert_eq!(app.handle_key(key(KeyCode::Char('v'))), Command::None);
         app.tab = Tab::Mailbox;
         // Без правок это не «несохранённые изменения»: можно перейти к другому профилю.

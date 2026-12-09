@@ -38,7 +38,8 @@ pub struct CallCommand {
 }
 
 pub async fn run(args: CallCommand) -> anyhow::Result<ExitCode> {
-    let setup = load_setup(&args.profile)?;
+    // `call` — руки владельца: правила группы по умолчанию плюс отметки профиля.
+    let setup = load_setup(&args.profile, crate::groups::DEFAULT_GROUP)?;
     let outcome = call_with(setup, &args.call, &mut TerminalIo::default()).await?;
     Ok(ExitCode::from(outcome.exit_code()))
 }
@@ -122,6 +123,7 @@ mod tests {
         let repo = ProfileRepo::new(dir.path().join("config"), dir.path().join("data"));
         let sources = Sources {
             credentials: Arc::new(MemoryCredentialStore::default()),
+            marks: Arc::new(|_: &str| Ok(Vec::new())),
             policy: Arc::new(|_: &str| LoadedValue {
                 value: Policy::default(),
                 warning: None,
@@ -131,7 +133,7 @@ mod tests {
             imap: ImapOptions::default(),
             jq: mail_mcp_core::jq::JqRunner::in_process(),
         };
-        let setup = Setup::load("work", &repo, None, &sources).unwrap();
+        let setup = Setup::load("work", "default", &repo, None, &sources).unwrap();
         let mut io = BufferIo::default();
         let args = parse(&["--profile", "work"]);
         let outcome = call_with(setup, &args.call, &mut io).await.unwrap();

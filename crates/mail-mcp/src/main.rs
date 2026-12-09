@@ -21,10 +21,16 @@ mod agents;
 mod cache;
 mod cli;
 mod clients;
+// Группы правил доступа: манифест и хранилище (связки агент×профиль — в `agents`).
+#[allow(dead_code)]
+mod groups;
 // Ворота доступа: на Windows детекции нет, доступ режет политика.
 #[cfg(unix)]
 mod gate;
 mod keys;
+// Миграция доступа 0.4 → 0.5: группа default из политики профиля.
+#[allow(dead_code)]
+mod migrate;
 #[allow(dead_code)]
 mod profiles;
 mod setup;

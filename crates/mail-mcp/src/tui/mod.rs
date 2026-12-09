@@ -36,7 +36,8 @@ use mail_api::credentials::{CredentialStore, KeyringCredentialStore, validate_pr
 use mail_api::oauth::{DEFAULT_LOGIN_TIMEOUT, OAuthLogin, OAuthSettings};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
-use app::{App, Command, Prompt, busy_message, saved_message};
+use crate::approved::Saved;
+use app::{App, Command, Prompt, Tab, busy_message, saved_message};
 use backend::{Backend, SystemBackend};
 
 /// Запускает TUI. `profile` — профиль, который выбрать при старте (если его нет — он
@@ -107,6 +108,11 @@ fn load_profile<B: Backend>(backend: &B, app: &mut App, name: &str) {
         .unwrap_or_default();
     app.set_journal(name, backend.journal(name, &filter));
     app.set_agents(name, backend.agents(name));
+    app.set_groups(backend.groups());
+    if app.tab == Tab::Groups {
+        let group = app.groups.selected_name().unwrap_or_default();
+        app.set_group_editor(name, backend.load_group(name, &group));
+    }
 }
 
 fn now() -> i64 {
@@ -177,24 +183,79 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
             });
             app.set_check(&profile, result.map(|c| (c.summary, c.folders)));
         }
-        Command::SavePolicy { profile, policy } => match backend.save_policy(&profile, &policy) {
-            Ok(saved) => {
-                app.policy_saved(&profile);
-                app.set_status(saved_message("rules", saved));
+        Command::SaveGroupPolicy {
+            profile,
+            group,
+            policy,
+        } => {
+            match backend.save_group_policy(&profile, &group, &policy) {
+                Ok((rules_saved, marks_saved)) => {
+                    app.policy_saved(&profile);
+                    let saved = if matches!(rules_saved, Saved::AfterPrompt)
+                        || matches!(marks_saved, Saved::AfterPrompt)
+                    {
+                        Saved::AfterPrompt
+                    } else {
+                        Saved::WithoutPrompt
+                    };
+                    app.set_status(format!(
+                        "{}: restart the MCP client to apply",
+                        saved_message("rules", saved)
+                    ));
+                }
+                // Отказ владельца или ошибка хранилища: действуют прежние правила.
+                Err(err) => app.set_status(format!("not saved, the previous rules apply: {err}")),
             }
-            // Отказ владельца или ошибка хранилища: действует прежняя политика.
-            Err(err) => app.set_status(format!("not saved, the previous rules apply: {err}")),
-        },
+        }
         Command::LoadJournal { profile, filter } => {
             app.set_journal(&profile, backend.journal(&profile, &filter));
             app.set_status("journal loaded");
         }
-        Command::LoadAgents { profile } => {
-            app.set_agents(&profile, backend.agents(&profile));
-            app.set_status("agents loaded");
+        Command::MigrateAccess { profile } => {
+            let status = backend.migrate_access(&profile);
+            // Группы и черновик группы перечитываются в любом случае; на вкладке Agents —
+            // ещё и агенты.
+            app.set_groups(backend.groups());
+            if app.tab == Tab::Groups {
+                let group = app.groups.selected_name().unwrap_or_default();
+                app.set_group_editor(&profile, backend.load_group(&profile, &group));
+            } else if app.tab == Tab::Agents {
+                app.set_agents(&profile, backend.agents(&profile));
+            }
+            app.set_status(status.unwrap_or_else(|err| err));
         }
-        Command::SaveAgents { profile, agents } => {
-            match backend.save_agent_grants(&profile, &agents) {
+        Command::AddGroup { name } => match backend.add_group(&name) {
+            Ok(()) => {
+                app.set_groups(backend.groups());
+                if let Some(index) = app
+                    .groups
+                    .names
+                    .as_ref()
+                    .and_then(|names| names.as_ref().ok())
+                    .and_then(|names| names.iter().position(|(group, _)| group == &name))
+                {
+                    app.groups.selected = index;
+                }
+                if let Some(profile) = app.current_name().map(str::to_owned) {
+                    app.set_group_editor(&profile, backend.load_group(&profile, &name));
+                }
+                app.set_status(format!("group `{name}` created: save its rules with s"));
+            }
+            Err(err) => app.set_status(format!("not added: {err}")),
+        },
+        Command::DeleteGroup { name } => match backend.delete_group(&name) {
+            Ok(()) => {
+                app.set_groups(backend.groups());
+                if let Some(profile) = app.current_name().map(str::to_owned) {
+                    let group = app.groups.selected_name().unwrap_or_default();
+                    app.set_group_editor(&profile, backend.load_group(&profile, &group));
+                }
+                app.set_status(format!("group `{name}` deleted"));
+            }
+            Err(err) => app.set_status(format!("not deleted: {err}")),
+        },
+        Command::SaveAgents { profile, bindings } => {
+            match backend.save_agent_grants(&profile, &bindings) {
                 Ok(saved) => app.set_status(format!(
                     "{}: restart the MCP client to apply",
                     saved_message("agent access", saved)
@@ -525,13 +586,36 @@ mod tests {
             self.names.borrow_mut().retain(|n| n != profile);
             Ok(())
         }
-        fn save_policy(&self, profile: &str, _: &Policy) -> Result<Saved, String> {
-            self.call(format!("save_policy {profile}"));
+        fn save_group_policy(
+            &self,
+            profile: &str,
+            group: &str,
+            _: &Policy,
+        ) -> Result<(Saved, Saved), String> {
+            self.call(format!("save_group_policy {profile} {group}"));
             if self.refuse_policy {
                 Err("the owner did not approve".into())
             } else {
-                Ok(Saved::WithoutPrompt)
+                Ok((Saved::WithoutPrompt, Saved::WithoutPrompt))
             }
+        }
+        fn load_group(&self, _profile: &str, _group: &str) -> Result<Option<Policy>, String> {
+            Ok(Some(Policy::default()))
+        }
+        fn groups(&self) -> Result<Vec<(String, bool)>, String> {
+            Ok(vec![("default".to_owned(), true)])
+        }
+        fn add_group(&self, name: &str) -> Result<(), String> {
+            self.call(format!("add_group {name}"));
+            Ok(())
+        }
+        fn delete_group(&self, name: &str) -> Result<(), String> {
+            self.call(format!("delete_group {name}"));
+            Ok(())
+        }
+        fn migrate_access(&self, profile: &str) -> Result<String, String> {
+            self.call(format!("migrate {profile}"));
+            Ok("migrated".into())
         }
         fn journal(&self, profile: &str, _: &JournalFilter) -> Result<Vec<JournalEntry>, String> {
             self.call(format!("journal {profile}"));
@@ -541,8 +625,12 @@ mod tests {
             self.call(format!("agents {profile}"));
             Ok(Vec::new())
         }
-        fn save_agent_grants(&self, profile: &str, agents: &[String]) -> Result<Saved, String> {
-            self.call(format!("save_agents {profile} {agents:?}"));
+        fn save_agent_grants(
+            &self,
+            profile: &str,
+            bindings: &[crate::agents::Binding],
+        ) -> Result<Saved, String> {
+            self.call(format!("save_agents {profile} {bindings:?}"));
             Ok(Saved::WithoutPrompt)
         }
         fn forget_agent(&self, key: &str) -> Result<bool, String> {
@@ -676,7 +764,7 @@ mod tests {
         };
         let mut app = App::new();
         reload(&fake, &mut app, None).await;
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         app.handle_key(event::KeyEvent::from(KeyCode::Enter));
         app.handle_key(event::KeyEvent::from(KeyCode::Char('y')));
@@ -717,7 +805,7 @@ mod tests {
         };
         let mut app = App::new();
         reload(&fake, &mut app, None).await;
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         let command = app.handle_key(event::KeyEvent::from(KeyCode::Char('v')));
         execute(&fake, &mut app, command).await;
@@ -854,7 +942,7 @@ mod tests {
         };
         let mut app = App::new();
         reload(&fake, &mut app, Some("work")).await;
-        app.tab = Tab::Clients;
+        app.tab = Tab::Agents;
         app.focus = Focus::Details;
         // Записи профиля и запись несуществующего профиля, но не соседнего.
         let names: Vec<_> = app
@@ -864,10 +952,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["a-current", "b-old", "by-hand"]);
 
-        assert_eq!(press(&mut app, KeyCode::Char('f')), Command::None);
-        assert_eq!(app.status, "nothing to repair");
-
-        press(&mut app, KeyCode::Down);
+        // f выбирает следующую проблемную запись по кругу; у `a-current` проблем нет.
         press(&mut app, KeyCode::Char('f'));
         let Some(Prompt::Confirm { lines, .. }) = &app.prompt else {
             panic!("{:?} {}", app.prompt, app.status);
@@ -877,6 +962,12 @@ mod tests {
         assert!(text.contains("`--log-level debug`"), "{text}");
         assert_eq!(press(&mut app, KeyCode::Char('n')), Command::None);
         assert!(!fake.calls.borrow().iter().any(|c| c.starts_with("repair")));
+
+        // Следующая проблемная — запись Claude Code с переменными окружения: её нельзя
+        // исправить без потерь, подтверждения нет.
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.prompt.is_none());
+        assert!(app.status.contains("by hand"), "{}", app.status);
 
         // Черновики профиля при исправлении не теряются.
         app.detail
@@ -890,12 +981,6 @@ mod tests {
         assert!(fake.calls.borrow().iter().any(|c| c == "repair b-old"));
         assert_eq!(app.client_message.as_deref(), Some("b-old repaired"));
         assert!(app.is_dirty());
-
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Char('f'));
-        assert!(app.prompt.is_none());
-        assert!(app.status.contains("by hand"), "{}", app.status);
     }
 
     #[tokio::test]
@@ -983,7 +1068,7 @@ mod tests {
         };
         let mut app = App::new();
         reload(&fake, &mut app, None).await;
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         let command = press(&mut app, KeyCode::Char('v'));
         execute(&fake, &mut app, command).await;
@@ -1031,7 +1116,7 @@ mod tests {
         assert_eq!(visible(&app), [false, true, false]);
         press(&mut app, KeyCode::Esc);
 
-        let Command::SavePolicy { policy, .. } = press(&mut app, KeyCode::Char('s')) else {
+        let Command::SaveGroupPolicy { policy, .. } = press(&mut app, KeyCode::Char('s')) else {
             panic!("{}", app.status);
         };
         assert_eq!(policy.marks.len(), 1);
@@ -1043,8 +1128,9 @@ mod tests {
         execute(
             &fake,
             &mut app,
-            Command::SavePolicy {
+            Command::SaveGroupPolicy {
                 profile: "work".into(),
+                group: "default".into(),
                 policy,
             },
         )
@@ -1083,7 +1169,7 @@ mod tests {
         };
         let mut app = App::new();
         reload(&fake, &mut app, None).await;
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         // Экспорт — только сохранённых правил.
         press(&mut app, KeyCode::Char('e'));
@@ -1113,7 +1199,7 @@ mod tests {
         let command = press(&mut app, KeyCode::Down);
         execute(&fake, &mut app, command).await;
         assert_eq!(app.current_name(), Some("work"));
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         press(&mut app, KeyCode::Char('i'));
         let command = type_text(&mut app, &path_text);
@@ -1136,7 +1222,12 @@ mod tests {
         assert_eq!(draft.rules, [super::preview::tests::verified_rule()]);
         // «Можно всё» из исходного профиля не переносится.
         assert_eq!(draft.mode, mail_mcp_core::policy::Mode::Rules);
-        let Command::SavePolicy { profile, policy } = press(&mut app, KeyCode::Char('s')) else {
+        let Command::SaveGroupPolicy {
+            profile,
+            group: _,
+            policy,
+        } = press(&mut app, KeyCode::Char('s'))
+        else {
             panic!("{}", app.status);
         };
         assert_eq!(profile, "work");

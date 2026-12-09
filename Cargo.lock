@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "mail-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "mail-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "mail-mcp-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

@@ -48,7 +48,7 @@ impl AgentsView {
             None => "loading…".into(),
             Some(Err(_)) => "not loaded".into(),
             Some(Ok(entries)) => {
-                let granted = entries.iter().filter(|entry| entry.granted).count();
+                let granted = entries.iter().filter(|entry| entry.group.is_some()).count();
                 format!("{granted} of {} agent(s) granted", entries.len())
             }
         }
@@ -57,7 +57,7 @@ impl AgentsView {
 
 /// Агент одной строкой: допуск, ключ, путь, когда подключался последний раз.
 pub fn entry_line(entry: &AgentEntry) -> String {
-    let marker = if entry.granted { "+" } else { "-" };
+    let marker = if entry.group.is_some() { "+" } else { "-" };
     let exe = entry
         .record
         .exe
@@ -108,7 +108,7 @@ mod tests {
                 first_seen: last_seen,
                 last_seen,
             },
-            granted,
+            group: granted.then(|| "default".to_owned()),
         }
     }
 

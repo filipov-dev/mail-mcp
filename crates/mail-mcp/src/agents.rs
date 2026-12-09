@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
 use mcp_kit::approval::policy::{
-    Approvable, KeyringPolicyStore, PolicyStore, platform_policy_store, read_policy,
+    Approvable, KeyringPolicyStore, PolicyStore, platform_policy_store,
     save_policy_with as kit_save,
 };
 use mcp_kit::approval::{ApprovalError, ApproveOutcome, Presence};
@@ -153,80 +153,163 @@ impl AgentRegistry {
     }
 }
 
-/// Допущенные к профилю агенты. Минимальное значение — никого; любой новый агент —
-/// расширение.
+/// Связка агента с профилем: какая группа правил действует для этого агента.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    /// Ключ агента (как в `agents.toml`): `claude`, `unknown-zsh`.
+    pub agent: String,
+    /// Имя группы правил ([`crate::groups`]).
+    pub group: String,
+}
+
+/// Связки агентов профиля. Минимальное значение — никого; новый агент или смена группы
+/// существующего — расширение.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ApprovedAgents(pub Vec<String>);
+pub struct ApprovedBindings(pub Vec<Binding>);
 
-impl Approvable for ApprovedAgents {
+impl ApprovedBindings {
+    fn parse(raw: &str) -> anyhow::Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw).context("invalid JSON")?;
+        match value {
+            // Формат 0.4: массив имён агентов строками, у всех группа default.
+            serde_json::Value::Array(items) if items.iter().all(serde_json::Value::is_string) => {
+                let agents: Vec<String> = serde_json::from_value(serde_json::Value::Array(items))
+                    .context("old agents format")?;
+                Ok(Self(
+                    agents
+                        .into_iter()
+                        .map(|agent| Binding {
+                            agent,
+                            group: crate::groups::DEFAULT_GROUP.to_owned(),
+                        })
+                        .collect(),
+                ))
+            }
+            // Формат 0.5: массив связок объектами.
+            serde_json::Value::Array(bindings) => {
+                serde_json::from_value(serde_json::Value::Array(bindings))
+                    .map(Self)
+                    .context("invalid bindings")
+            }
+            other => bail!("expected an array, got {other}"),
+        }
+    }
+
+    fn binding(&self, agent: &str) -> Option<&Binding> {
+        self.0.iter().find(|binding| binding.agent == agent)
+    }
+}
+
+impl Approvable for ApprovedBindings {
     fn minimal() -> Self {
         Self(Vec::new())
     }
 
     fn widens(&self, previous: &Self) -> bool {
-        self.0.iter().any(|agent| !previous.0.contains(agent))
+        self.0
+            .iter()
+            .any(|binding| match previous.binding(&binding.agent) {
+                // Новый агент — расширение.
+                None => true,
+                // Смена группы существующего тоже: группа может быть шире прежней.
+                Some(old) => old.group != binding.group,
+            })
     }
 
     fn summary(&self) -> String {
         match self.0.len() {
             0 => "no agents to read this mailbox".into(),
-            1 => format!("the agent {} to read this mailbox", self.0[0]),
+            1 => binding_summary(&self.0[0]),
             2 => format!(
-                "the agents {} and {} to read this mailbox",
-                self.0[0], self.0[1]
+                "{} and {}",
+                binding_summary(&self.0[0]),
+                binding_summary(&self.0[1])
             ),
             _ => format!(
-                "the agents {} and {} more to read this mailbox",
-                self.0[..2].join(", "),
-                self.0.len() - 2
+                "{} and {} more",
+                binding_summary(&self.0[0]),
+                self.0.len() - 1
             ),
         }
     }
 }
 
-/// Допущенные агенты профиля; пустой список, если записи нет. Ошибка — хранилище
-/// недоступно или запись не разбирается: ворота доступа закрываются (`serve` предупредит).
-pub fn load_agents(profile: &str) -> anyhow::Result<Vec<String>> {
-    let store = platform_policy_store(BIN, AGENTS_KIND).map_err(|err| anyhow!(err))?;
-    load_agents_with(&store, profile)
+fn binding_summary(binding: &Binding) -> String {
+    format!(
+        "the agent {} to read this mailbox by the group `{}`",
+        binding.agent, binding.group
+    )
 }
 
-/// [`load_agents`] из явного хранилища.
-pub fn load_agents_with(store: &dyn PolicyStore, profile: &str) -> anyhow::Result<Vec<String>> {
-    let value = read_policy::<ApprovedAgents>(store, profile).map_err(|err| {
+/// [`load_bindings`] из явного хранилища.
+pub fn load_bindings_with(store: &dyn PolicyStore, profile: &str) -> anyhow::Result<Vec<Binding>> {
+    let raw = store.load(profile).map_err(|err| {
         anyhow!(
             "cannot read the approved agents of profile `{profile}` from the system keychain: \
              {err}"
         )
     })?;
-    Ok(value.map(|agents| agents.0).unwrap_or_default())
+    match raw {
+        None => Ok(Vec::new()),
+        Some(raw) => ApprovedBindings::parse(&raw)
+            .map(|bindings| bindings.0)
+            .with_context(|| {
+                format!("the approved agents of profile `{profile}` cannot be parsed")
+            }),
+    }
 }
 
-/// Выдаёт права агентам; расширение — после подтверждения владельца, отзыв — без запроса.
-pub fn save_agents(profile: &str, agents: Vec<String>) -> anyhow::Result<crate::approved::Saved> {
+/// Группа агента `key` на профиле; `None` — связки нет, доступа нет.
+pub fn bound_group(profile: &str, key: &str) -> anyhow::Result<Option<String>> {
+    let store = platform_policy_store(BIN, AGENTS_KIND).map_err(|err| anyhow!(err))?;
+    bound_group_with(&store, profile, key)
+}
+
+/// [`bound_group`] из явного хранилища.
+pub fn bound_group_with(
+    store: &dyn PolicyStore,
+    profile: &str,
+    key: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(load_bindings_with(store, profile)?
+        .into_iter()
+        .find(|binding| binding.agent == key)
+        .map(|binding| binding.group))
+}
+
+/// Сохраняет связки; расширение — после подтверждения владельца, отзыв — без запроса.
+pub fn save_bindings(
+    profile: &str,
+    bindings: Vec<Binding>,
+) -> anyhow::Result<crate::approved::Saved> {
     let store = platform_policy_store(BIN, AGENTS_KIND).map_err(|err| anyhow!(err))?;
     let presence = mcp_kit::approval::platform_presence();
-    save_agents_with(&store, presence.as_deref(), profile, agents)
+    save_bindings_with(&store, presence.as_deref(), profile, bindings)
 }
 
-/// [`save_agents`] с явными хранилищем и подтверждением (`None` — платформа без него).
-pub fn save_agents_with(
+/// [`save_bindings`] с явными хранилищем и подтверждением (`None` — платформа без него).
+pub fn save_bindings_with(
     store: &dyn PolicyStore,
     presence: Option<&dyn Presence>,
     profile: &str,
-    agents: Vec<String>,
+    bindings: Vec<Binding>,
 ) -> anyhow::Result<crate::approved::Saved> {
-    let mut agents = agents;
-    agents.sort();
-    agents.dedup();
-    for agent in &agents {
-        if agent.is_empty() || agent.chars().any(char::is_whitespace) {
-            bail!("invalid agent key `{agent}`");
-        }
+    let mut bindings = bindings;
+    bindings.sort_by(|a, b| (&a.agent, &a.group).cmp(&(&b.agent, &b.group)));
+    bindings.dedup();
+    for binding in &bindings {
+        validate_agent_key(&binding.agent)?;
+        crate::groups::validate_group_name(&binding.group)?;
     }
     let target = format!("{BIN} profile \"{profile}\"");
-    match kit_save(store, presence, profile, &target, &ApprovedAgents(agents)) {
+    match kit_save(
+        store,
+        presence,
+        profile,
+        &target,
+        &ApprovedBindings(bindings),
+    ) {
         Ok(ApproveOutcome::SavedAfterPrompt) => Ok(crate::approved::Saved::AfterPrompt),
         Ok(ApproveOutcome::SavedWithoutPrompt | ApproveOutcome::Removed) => {
             Ok(crate::approved::Saved::WithoutPrompt)
@@ -238,6 +321,31 @@ pub fn save_agents_with(
         Err(err) => Err(anyhow!(err))
             .with_context(|| format!("failed to save the agents of profile `{profile}`")),
     }
+}
+
+/// Перезаписывает связки без одобрения: для миграции 0.4 → 0.5, где набор агентов уже
+/// одобрен в старом формате, а меняется только форма записи.
+pub fn rewrite_bindings_raw(
+    store: &dyn PolicyStore,
+    profile: &str,
+    bindings: &[Binding],
+) -> anyhow::Result<()> {
+    for binding in bindings {
+        validate_agent_key(&binding.agent)?;
+        crate::groups::validate_group_name(&binding.group)?;
+    }
+    let value = ApprovedBindings(bindings.to_vec());
+    let raw = serde_json::to_string(&value).context("failed to serialize bindings")?;
+    store
+        .save(profile, &raw)
+        .with_context(|| format!("failed to save the bindings of profile `{profile}`"))
+}
+
+fn validate_agent_key(agent: &str) -> anyhow::Result<()> {
+    if agent.is_empty() || agent.chars().any(char::is_whitespace) {
+        bail!("invalid agent key `{agent}`");
+    }
+    Ok(())
 }
 
 /// Предупреждение для stderr при недоступном хранилище прав агентов (без него ворота
@@ -254,35 +362,41 @@ pub fn forget_store() -> anyhow::Result<KeyringPolicyStore> {
     platform_policy_store(BIN, AGENTS_KIND).map_err(|err| anyhow!(err))
 }
 
-/// Прочитанное для TUI: записи списка агентов с признаком допуска к профилю.
+/// Прочитанное для TUI: записи списка агентов со связкой к профилю.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentEntry {
     pub key: String,
     pub record: AgentRecord,
-    pub granted: bool,
+    /// Группа правил агента на этом профиле; `None` — доступа нет.
+    pub group: Option<String>,
 }
 
-/// Список агентов профиля для TUI: записи `agents.toml` плюс допущенные без записи.
+/// Список агентов профиля для TUI: записи `agents.toml` плюс связанные без записи.
 pub fn entries(
     registry: &AgentRegistry,
     store: &dyn PolicyStore,
     profile: &str,
 ) -> anyhow::Result<Vec<AgentEntry>> {
-    let granted = load_agents_with(store, profile)?;
+    let bindings = load_bindings_with(store, profile)?;
     let mut agents = registry.list()?;
-    for key in &granted {
-        agents.entry(key.clone()).or_insert_with(|| AgentRecord {
-            exe: None,
-            chain: Vec::new(),
-            known: true,
-            first_seen: 0,
-            last_seen: 0,
-        });
+    for binding in &bindings {
+        agents
+            .entry(binding.agent.clone())
+            .or_insert_with(|| AgentRecord {
+                exe: None,
+                chain: Vec::new(),
+                known: true,
+                first_seen: 0,
+                last_seen: 0,
+            });
     }
     Ok(agents
         .into_iter()
         .map(|(key, record)| AgentEntry {
-            granted: granted.contains(&key),
+            group: bindings
+                .iter()
+                .find(|binding| binding.agent == key)
+                .map(|binding| binding.group.clone()),
             key,
             record,
         })
@@ -363,68 +477,200 @@ mod tests {
         assert_eq!(agents["claude"].last_seen, 2);
     }
 
+    fn binding(agent: &str, group: &str) -> Binding {
+        Binding {
+            agent: agent.into(),
+            group: group.into(),
+        }
+    }
+
     #[test]
-    fn grants_need_approval_to_add_and_not_to_remove() {
+    fn bindings_need_approval_to_add_and_not_to_remove() {
         let store = MemoryPolicyStore::default();
         assert_eq!(
-            load_agents_with(&store, "work").unwrap(),
-            Vec::<String>::new()
+            load_bindings_with(&store, "work").unwrap(),
+            Vec::<Binding>::new()
         );
 
         let allow = FakePresence::new(true);
         assert_eq!(
-            save_agents_with(&store, Some(&allow), "work", vec!["claude".into()]).unwrap(),
+            save_bindings_with(
+                &store,
+                Some(&allow),
+                "work",
+                vec![binding("claude", "default")]
+            )
+            .unwrap(),
             crate::approved::Saved::AfterPrompt
         );
         assert_eq!(
             allow.reason.borrow().as_str(),
-            "allow the agent claude to read this mailbox for mail-mcp profile \"work\""
+            "allow the agent claude to read this mailbox by the group `default` for mail-mcp \
+             profile \"work\""
         );
         assert_eq!(
-            load_agents_with(&store, "work").unwrap(),
-            ["claude".to_owned()]
+            load_bindings_with(&store, "work").unwrap(),
+            [binding("claude", "default")]
         );
 
-        // Тот же список — без запроса; добавление — с запросом; отказ сохраняет прежних.
+        // Те же связки — без запроса; новый агент — с запросом; отказ сохраняет прежних.
         let deny = FakePresence::new(false);
         assert_eq!(
-            save_agents_with(&store, Some(&deny), "work", vec!["claude".into()]).unwrap(),
+            save_bindings_with(
+                &store,
+                Some(&deny),
+                "work",
+                vec![binding("claude", "default")]
+            )
+            .unwrap(),
             crate::approved::Saved::WithoutPrompt
         );
-        assert!(save_agents_with(&store, Some(&deny), "work", vec!["codex".into()]).is_err());
+        assert!(
+            save_bindings_with(
+                &store,
+                Some(&deny),
+                "work",
+                vec![binding("codex", "default")]
+            )
+            .is_err()
+        );
         assert_eq!(
-            load_agents_with(&store, "work").unwrap(),
-            ["claude".to_owned()]
+            load_bindings_with(&store, "work").unwrap(),
+            [binding("claude", "default")]
         );
 
         // Отзыв — сужение, без запроса.
         assert_eq!(
-            save_agents_with(&store, Some(&deny), "work", Vec::new()).unwrap(),
+            save_bindings_with(&store, Some(&deny), "work", Vec::new()).unwrap(),
             crate::approved::Saved::WithoutPrompt
         );
         assert_eq!(
-            load_agents_with(&store, "work").unwrap(),
-            Vec::<String>::new()
+            load_bindings_with(&store, "work").unwrap(),
+            Vec::<Binding>::new()
         );
         // Единственный запрос — отклонённое добавление codex.
         assert_eq!(deny.asked.get(), 1);
     }
 
     #[test]
-    fn grants_are_sorted_and_deduplicated() {
+    fn a_group_change_is_a_widening() {
         let store = MemoryPolicyStore::default();
-        save_agents_with(
+        save_bindings_with(&store, None, "work", vec![binding("claude", "strict")]).unwrap();
+
+        // Смена группы может расширить доступ: запрос владельцу.
+        let allow = FakePresence::new(true);
+        assert_eq!(
+            save_bindings_with(
+                &store,
+                Some(&allow),
+                "work",
+                vec![binding("claude", "wide")]
+            )
+            .unwrap(),
+            crate::approved::Saved::AfterPrompt
+        );
+        assert_eq!(
+            load_bindings_with(&store, "work").unwrap(),
+            [binding("claude", "wide")]
+        );
+    }
+
+    #[test]
+    fn bindings_are_sorted_deduplicated_and_validated() {
+        let store = MemoryPolicyStore::default();
+        save_bindings_with(
             &store,
             None,
             "work",
-            vec!["codex".into(), "claude".into(), "codex".into()],
+            vec![
+                binding("codex", "default"),
+                binding("claude", "default"),
+                binding("codex", "default"),
+            ],
         )
         .unwrap();
         assert_eq!(
-            load_agents_with(&store, "work").unwrap(),
-            ["claude".to_owned(), "codex".to_owned()]
+            load_bindings_with(&store, "work").unwrap(),
+            [binding("claude", "default"), binding("codex", "default")]
         );
-        assert!(save_agents_with(&store, None, "work", vec!["a b".into()]).is_err());
+        assert!(save_bindings_with(&store, None, "work", vec![binding("a b", "default")]).is_err());
+        assert!(save_bindings_with(&store, None, "work", vec![binding("claude", "a b")]).is_err());
+    }
+
+    #[test]
+    fn bound_group_finds_the_agent() {
+        let store = MemoryPolicyStore::default();
+        save_bindings_with(
+            &store,
+            None,
+            "work",
+            vec![binding("claude", "news"), binding("codex", "all")],
+        )
+        .unwrap();
+        assert_eq!(
+            bound_group_with(&store, "work", "claude")
+                .unwrap()
+                .as_deref(),
+            Some("news")
+        );
+        assert_eq!(
+            bound_group_with(&store, "work", "codex")
+                .unwrap()
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(bound_group_with(&store, "work", "zed").unwrap(), None);
+        assert_eq!(bound_group_with(&store, "empty", "claude").unwrap(), None);
+    }
+
+    #[test]
+    fn old_agent_list_is_read_as_default_bindings() {
+        // Формат 0.4: голый массив имён.
+        let store = MemoryPolicyStore::default();
+        store
+            .items
+            .borrow_mut()
+            .insert("work".into(), r#"["claude","codex"]"#.into());
+        assert_eq!(
+            load_bindings_with(&store, "work").unwrap(),
+            [binding("claude", "default"), binding("codex", "default")]
+        );
+        // Формат 0.5: массив связок объектами.
+        store
+            .items
+            .borrow_mut()
+            .insert("work".into(), r#"[{"agent":"zed","group":"news"}]"#.into());
+        assert_eq!(
+            load_bindings_with(&store, "work").unwrap(),
+            [binding("zed", "news")]
+        );
+        // Новая запись пишется в новом формате: массив связок.
+        save_bindings_with(&store, None, "work", vec![binding("claude", "news")]).unwrap();
+        let raw = store.items.borrow().get("work").cloned().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value[0]["agent"], "claude");
+        assert_eq!(value[0]["group"], "news");
+    }
+
+    #[test]
+    fn raw_rewrite_changes_only_the_shape() {
+        // Миграция 0.4 → 0.5: те же агенты, без одобрения — форма записи, не права.
+        let store = MemoryPolicyStore::default();
+        store
+            .items
+            .borrow_mut()
+            .insert("work".into(), r#"["claude","codex"]"#.into());
+        rewrite_bindings_raw(
+            &store,
+            "work",
+            &[binding("claude", "default"), binding("codex", "default")],
+        )
+        .unwrap();
+        assert_eq!(
+            load_bindings_with(&store, "work").unwrap(),
+            [binding("claude", "default"), binding("codex", "default")]
+        );
+        assert!(rewrite_bindings_raw(&store, "work", &[binding("a b", "default")]).is_err());
     }
 
     #[test]
@@ -434,11 +680,11 @@ mod tests {
             .items
             .borrow_mut()
             .insert("work".into(), "not json".into());
-        assert!(load_agents_with(&store, "work").is_err());
+        assert!(load_bindings_with(&store, "work").is_err());
     }
 
     #[test]
-    fn entries_merge_the_registry_and_the_grants() {
+    fn entries_merge_the_registry_and_the_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let registry = registry(dir.path());
         registry.record(&identity("claude", &["node"]), 1).unwrap();
@@ -446,37 +692,57 @@ mod tests {
             .record(&identity("unknown-bun", &["bun"]), 2)
             .unwrap();
         let store = MemoryPolicyStore::default();
-        save_agents_with(&store, None, "work", vec!["codex".into(), "claude".into()]).unwrap();
+        save_bindings_with(
+            &store,
+            None,
+            "work",
+            vec![binding("codex", "news"), binding("claude", "default")],
+        )
+        .unwrap();
 
         let entries = entries(&registry, &store, "work").unwrap();
-        let granted: Vec<&str> = entries
+        let bound: Vec<(&str, &str)> = entries
             .iter()
-            .filter(|entry| entry.granted)
-            .map(|entry| entry.key.as_str())
+            .filter_map(|entry| {
+                entry
+                    .group
+                    .as_deref()
+                    .map(|group| (entry.key.as_str(), group))
+            })
             .collect();
-        assert_eq!(granted, ["claude", "codex"]);
-        // Допущенный без записи появился в списке; запись `unknown-bun` — тоже.
+        assert_eq!(bound, [("claude", "default"), ("codex", "news")]);
+        // Связанный без записи появился в списке; запись `unknown-bun` — тоже.
         let codex = entries.iter().find(|entry| entry.key == "codex").unwrap();
         assert_eq!(codex.record.first_seen, 0);
         assert!(entries.iter().any(|entry| entry.key == "unknown-bun"));
+        let unknown = entries
+            .iter()
+            .find(|entry| entry.key == "unknown-bun")
+            .unwrap();
+        assert_eq!(unknown.group, None);
     }
 
     #[test]
-    fn widening_summary_lists_the_agents() {
-        let one = ApprovedAgents(vec!["claude".into()]);
-        assert_eq!(one.summary(), "the agent claude to read this mailbox");
-        let two = ApprovedAgents(vec!["claude".into(), "codex".into()]);
+    fn widening_summary_lists_the_bindings() {
+        let one = ApprovedBindings(vec![binding("claude", "news")]);
+        assert_eq!(
+            one.summary(),
+            "the agent claude to read this mailbox by the group `news`"
+        );
+        let two = ApprovedBindings(vec![binding("claude", "news"), binding("codex", "all")]);
         assert_eq!(
             two.summary(),
-            "the agents claude and codex to read this mailbox"
+            "the agent claude to read this mailbox by the group `news` and the agent codex to \
+             read this mailbox by the group `all`"
         );
-        let many = ApprovedAgents(vec!["a".into(), "b".into(), "c".into()]);
+        let many = ApprovedBindings(vec![
+            binding("a", "g"),
+            binding("b", "g"),
+            binding("c", "g"),
+        ]);
+        assert!(many.summary().contains("and 2 more"), "{}", many.summary());
         assert_eq!(
-            many.summary(),
-            "the agents a, b and 1 more to read this mailbox"
-        );
-        assert_eq!(
-            ApprovedAgents::minimal().summary(),
+            ApprovedBindings::minimal().summary(),
             "no agents to read this mailbox"
         );
     }

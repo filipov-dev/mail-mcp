@@ -96,7 +96,7 @@ fn key_hints(app: &App) -> &'static str {
         (None, Focus::Details, Tab::Mailbox) => {
             "↑↓ row · Enter change/run · s save mailbox · c check · d remove directory · ← profiles"
         }
-        (None, Focus::Details, Tab::Rules) => match app.detail.as_ref().map(|d| d.policy.view) {
+        (None, Focus::Details, Tab::Groups) => match app.detail.as_ref().map(|d| d.policy.view) {
             Some(View::Rule { .. }) => {
                 "↑↓ · Enter edit/open · a add condition · d delete · Space on/off · s save · Esc back"
             }
@@ -106,7 +106,8 @@ fn key_hints(app: &App) -> &'static str {
             }
             _ => {
                 "↑↓ · Enter mode/open rule · a add · Space on/off · d delete · s save · u revert · \
-                 v preview · M marks · e export · i import"
+                 v preview · M marks · e export · i import · [ ] group · n new group · D delete \
+                 group"
             }
         },
         (None, Focus::Details, Tab::Journal) => {
@@ -114,9 +115,9 @@ fn key_hints(app: &App) -> &'static str {
              · e erase cache · ← back"
         }
         (None, Focus::Details, Tab::Agents) => {
-            "↑↓ agent · Space grant/revoke · x remove record · g refresh · ← back"
+            "↑↓ agent · Space grant/revoke · f repair registration · x remove record · g refresh \
+             · ← back"
         }
-        (None, Focus::Details, Tab::Clients) => "↑↓ entry · f repair the entry · ← profiles",
     }
 }
 
@@ -190,10 +191,9 @@ fn draw_details(frame: &mut Frame<'_>, app: &App, area: Rect) {
     };
     match app.tab {
         Tab::Mailbox => draw_mailbox(frame, app, detail, content),
-        Tab::Rules => draw_rules(frame, app, detail, content),
+        Tab::Groups => draw_groups(frame, app, detail, content),
         Tab::Journal => draw_journal(frame, app, detail, content),
         Tab::Agents => draw_agents(frame, app, detail, content),
-        Tab::Clients => draw_clients(frame, app, detail, content),
     }
 }
 
@@ -325,7 +325,7 @@ fn mode_line(mode: Mode) -> Line<'static> {
     }
 }
 
-fn draw_rules(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
+fn draw_groups(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
     let editor = &detail.policy;
     let problems = editor.draft.validate();
     let warnings = editor.draft.warnings();
@@ -642,9 +642,10 @@ fn draw_journal(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
 /// Вкладка Agents: кто подключался и кому выданы права.
 fn draw_agents(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
     let view = &detail.agents;
-    let [head, list, footer] = Layout::vertical([
+    let [head, list, regs, footer] = Layout::vertical([
         Constraint::Length(2),
-        Constraint::Min(1),
+        Constraint::Min(4),
+        Constraint::Min(6),
         Constraint::Length(3),
     ])
     .areas(area);
@@ -675,7 +676,7 @@ fn draw_agents(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
                 .iter()
                 .map(|entry| {
                     let mut line = ListItem::new(agents::entry_line(entry));
-                    if entry.granted {
+                    if entry.group.is_some() {
                         line = line.green();
                     } else {
                         line = line.dim();
@@ -691,6 +692,12 @@ fn draw_agents(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
             );
         }
     }
+    // Регистрации этого профиля (и сироты): чем клиент запускает сервер, что чинит f.
+    let mut regs_lines = vec![Line::from(
+        Span::from(" Registrations of this profile ").bold(),
+    )];
+    regs_lines.extend(client_lines(app, detail));
+    frame.render_widget(Paragraph::new(regs_lines).wrap(Wrap { trim: false }), regs);
     frame.render_widget(
         Paragraph::new(agents::footer(&detail.name))
             .wrap(Wrap { trim: true })
@@ -699,7 +706,8 @@ fn draw_agents(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
     );
 }
 
-fn draw_clients(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
+/// Строки регистраций этого профиля (и сирот): чем клиент запускает сервер, что чинит f.
+fn client_lines<'a>(app: &'a App, detail: &'a Detail) -> Vec<Line<'a>> {
     let entries = app.client_entries();
     let selected = app.client_selected.min(entries.len().saturating_sub(1));
     let mut lines: Vec<Line<'_>> = Vec::new();
@@ -758,7 +766,7 @@ fn draw_clients(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
         ))
         .dim(),
     );
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    lines
 }
 
 fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -1006,7 +1014,7 @@ mod tests {
     #[test]
     fn renders_rules_with_and_or_and_checks() {
         let mut app = app();
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         for code in [
             KeyCode::Char('a'),
@@ -1061,7 +1069,7 @@ mod tests {
     #[test]
     fn renders_allow_all_warning() {
         let mut app = app();
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         press(&mut app, KeyCode::Enter);
         let screen = render(&app);
@@ -1086,7 +1094,7 @@ mod tests {
             "{screen}"
         );
         app.prompt = None;
-        app.tab = Tab::Clients;
+        app.tab = Tab::Agents;
         assert!(render(&app).contains("mail-mcp connect claude-code --profile work"));
 
         // Прежняя запись: то же, что скажет `serve`, и как исправить вручную.
@@ -1159,7 +1167,7 @@ mod tests {
         use mail_mcp_core::policy::marks::message_mark;
 
         let mut app = app();
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         assert!(render(&app).contains("No marked messages"));
         let headers = crate::tui::marks::tests::mail("INBOX", 1, "a@example.com", "Plan", &[]);
@@ -1190,7 +1198,7 @@ mod tests {
     #[test]
     fn verified_sender_flag_explains_domain_only() {
         let mut app = app();
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::Char('a'));
@@ -1217,7 +1225,7 @@ mod tests {
     #[test]
     fn condition_editor_shows_regex_errors_and_matches() {
         let mut app = app();
-        app.tab = Tab::Rules;
+        app.tab = Tab::Groups;
         app.focus = Focus::Details;
         let detail = app.detail.as_mut().unwrap();
         let mut rule = crate::tui::preview::tests::verified_rule();

@@ -14,10 +14,10 @@
 
 use anyhow::{Context, anyhow, bail};
 use mail_api::account::{AccountConfig, AuthMethod, IMAPS_PORT, Provider};
-use mail_mcp_core::policy::{self, Mode, Policy};
+use mail_mcp_core::policy::{self, Mark, Mode, Policy};
 use mcp_kit::approval::policy::{
-    Approvable, PolicyStore, load_policy_with as kit_load, platform_policy_store, read_policy,
-    save_policy_with as kit_save,
+    Approvable, KeyringPolicyStore, PolicyStore, load_policy_with as kit_load,
+    platform_policy_store, read_policy, save_policy_with as kit_save,
 };
 use mcp_kit::approval::{
     self, ApprovalError, ApprovalStore, ApproveOutcome, Presence, platform_presence,
@@ -252,18 +252,40 @@ fn save<T: Approvable>(
     what: &str,
 ) -> anyhow::Result<Saved> {
     mail_api::credentials::validate_profile_name(profile)?;
-    let target = format!("{BIN} profile \"{profile}\"");
-    match kit_save(store, presence, profile, &target, value) {
+    save_keyed(
+        store,
+        presence,
+        profile,
+        value,
+        what,
+        &format!("{BIN} profile \"{profile}\""),
+        &format!("profile `{profile}`"),
+    )
+}
+
+/// Сохраняет значение по произвольному ключу (ключ группы правил) с готовым текстом
+/// запроса. Профиль не проверяется: ключом может быть имя группы.
+fn save_keyed<T: Approvable>(
+    store: &dyn PolicyStore,
+    presence: Option<&dyn Presence>,
+    key: &str,
+    value: &T,
+    what: &str,
+    target: &str,
+    where_text: &str,
+) -> anyhow::Result<Saved> {
+    match kit_save(store, presence, key, target, value) {
         Ok(ApproveOutcome::SavedAfterPrompt) => Ok(Saved::AfterPrompt),
         Ok(ApproveOutcome::SavedWithoutPrompt | ApproveOutcome::Removed) => {
             Ok(Saved::WithoutPrompt)
         }
         Err(ApprovalError::Denied(reason)) => Err(anyhow!(
-            "the owner did not approve the new {what} of profile `{profile}` ({reason}); the \
-             previous {what} stay in effect"
+            "the owner did not approve the new {what} of {where_text} ({reason}); the previous \
+             {what} stay in effect"
         )),
-        Err(err) => Err(anyhow!(err))
-            .with_context(|| format!("failed to save the {what} of profile `{profile}`")),
+        Err(err) => {
+            Err(anyhow!(err)).with_context(|| format!("failed to save the {what} of {where_text}"))
+        }
     }
 }
 
@@ -306,6 +328,175 @@ pub fn save_header_cache_with(
     )
 }
 
+/// Правила группы (`mail-mcp.group`, ключ — имя группы). Отметки в группе не живут:
+/// они принадлежат профилю ([`save_marks`]), в группу попадают только режим и правила.
+///
+/// Требует [`crate::groups::validate_group_name`].
+pub fn save_group_policy(name: &str, policy: &Policy) -> anyhow::Result<Saved> {
+    let store = crate::groups::policy_store()?;
+    let presence = platform_presence();
+    save_group_policy_with(&store, presence.as_deref(), name, policy)
+}
+
+/// [`save_group_policy`] с явными хранилищем и подтверждением (`None` — платформа без
+/// него).
+pub fn save_group_policy_with(
+    store: &dyn PolicyStore,
+    presence: Option<&dyn Presence>,
+    name: &str,
+    policy: &Policy,
+) -> anyhow::Result<Saved> {
+    crate::groups::validate_group_name(name)?;
+    if !policy.marks.is_empty() {
+        bail!("a group holds only the mode and rules; marks live on the profile");
+    }
+    save_keyed(
+        store,
+        presence,
+        name,
+        &ApprovedPolicy(policy.clone()),
+        "rules",
+        &format!("{BIN} group \"{name}\""),
+        &format!("group `{name}`"),
+    )
+}
+
+/// Правила группы в виде [`LoadedValue`]: нет правил — минимальные (не видно ничего) с
+/// предупреждением; не читаются — тоже минимальные с предупреждением. Для `serve`.
+pub fn load_group_policy_loaded(name: &str) -> LoadedValue<Policy> {
+    match load_group_policy(name) {
+        Ok(Some(policy)) => LoadedValue {
+            value: policy,
+            warning: None,
+        },
+        Ok(None) => LoadedValue {
+            value: Policy::default(),
+            warning: Some(format!(
+                "no approved rules for group `{name}`; no messages are visible to the agent"
+            )),
+        },
+        Err(err) => LoadedValue {
+            value: Policy::default(),
+            warning: Some(format!(
+                "cannot read the approved rules of group `{name}` ({err:#}); no messages are \
+                 visible to the agent"
+            )),
+        },
+    }
+}
+
+/// Правила группы; `Ok(None)` — группы с правилами ещё нет (манифест может быть, а
+/// правил нет: владелец ещё не сохранил их). Ошибка — хранилище недоступно или запись
+/// не разбирается: сервер считает группу минимальной.
+pub fn load_group_policy(name: &str) -> anyhow::Result<Option<Policy>> {
+    let store = crate::groups::policy_store()?;
+    load_group_policy_with(&store, name)
+}
+
+/// [`load_group_policy`] из явного хранилища.
+pub fn load_group_policy_with(
+    store: &dyn PolicyStore,
+    name: &str,
+) -> anyhow::Result<Option<Policy>> {
+    crate::groups::validate_group_name(name)?;
+    let value = read_policy::<ApprovedPolicy>(store, name).map_err(|err| {
+        anyhow!("cannot read the approved rules of group `{name}` from the system keychain: {err}")
+    })?;
+    Ok(value.map(|policy| policy.0))
+}
+
+/// Ручные отметки профиля (`mail-mcp.marks`, ключ — имя профиля): разрешают конкретные
+/// письма агенту вне правил группы. Минимальное значение — никаких отметок.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApprovedMarks(pub Vec<Mark>);
+
+impl Approvable for ApprovedMarks {
+    fn minimal() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Новая отметка — расширение: письмо становится видно агенту. Правка и удаление —
+    /// нет.
+    fn widens(&self, previous: &Self) -> bool {
+        self.0.iter().any(|mark| {
+            !previous
+                .0
+                .iter()
+                .any(|old| old.id == mark.id && old.messages == mark.messages)
+        })
+    }
+
+    fn summary(&self) -> String {
+        let messages: usize = self.0.iter().map(|mark| mark.message_count()).sum();
+        match messages {
+            0 => "no manually marked messages".into(),
+            1 => "1 manually marked message to be readable".into(),
+            n => format!("{n} manually marked messages to be readable"),
+        }
+    }
+}
+
+/// Вид одобренного значения: отметки профиля (`mail-mcp.marks`).
+pub const MARKS_KIND: &str = "marks";
+
+pub fn marks_store() -> anyhow::Result<KeyringPolicyStore> {
+    platform_policy_store(BIN, MARKS_KIND).map_err(|err| anyhow!(err))
+}
+
+/// Одобренные отметки профиля; пустой список, если записи нет.
+pub fn load_marks(profile: &str) -> anyhow::Result<Vec<Mark>> {
+    let store = marks_store()?;
+    load_marks_with(&store, profile)
+}
+
+/// [`load_marks`] из явного хранилища.
+pub fn load_marks_with(store: &dyn PolicyStore, profile: &str) -> anyhow::Result<Vec<Mark>> {
+    let value = read_policy::<ApprovedMarks>(store, profile).map_err(|err| {
+        anyhow!(
+            "cannot read the marked messages of profile `{profile}` from the system keychain: {err}"
+        )
+    })?;
+    Ok(value.map(|marks| marks.0).unwrap_or_default())
+}
+
+/// Сохраняет отметки профиля; новая отметка — после подтверждения владельца.
+pub fn save_marks(profile: &str, marks: Vec<Mark>) -> anyhow::Result<Saved> {
+    let store = marks_store()?;
+    let presence = platform_presence();
+    save_marks_with(&store, presence.as_deref(), profile, marks)
+}
+
+/// [`save_marks`] с явными хранилищем и подтверждением.
+pub fn save_marks_with(
+    store: &dyn PolicyStore,
+    presence: Option<&dyn Presence>,
+    profile: &str,
+    marks: Vec<Mark>,
+) -> anyhow::Result<Saved> {
+    save(
+        store,
+        presence,
+        profile,
+        &ApprovedMarks(marks),
+        "marked messages",
+    )
+}
+
+/// Хранилище отметок профиля для миграции (перезапись без одобрения: содержимое уже
+/// было одобрено в составе старой политики).
+pub fn rewrite_marks_raw(
+    store: &dyn PolicyStore,
+    profile: &str,
+    marks: &[Mark],
+) -> anyhow::Result<()> {
+    let value = ApprovedMarks(marks.to_vec());
+    let raw = serde_json::to_string(&value).context("failed to serialize marks")?;
+    store
+        .save(profile, &raw)
+        .with_context(|| format!("failed to save the marks of profile `{profile}`"))
+}
+
 /// Удаляет профиль вместе со всеми одобрениями: на macOS — прав (`mail-mcp.access`, каталоги
 /// `allow_path`), везде — политики, настроек ящика, кэша и прав агентов. Одобрения
 /// удаляются первыми, даже если их нет: иначе новый профиль с тем же именем получил бы их
@@ -316,9 +507,10 @@ pub fn forget<T>(profile: &str, remove: impl FnOnce() -> anyhow::Result<T>) -> a
     let account = platform_policy_store(BIN, ACCOUNT_KIND)?;
     let cache = platform_policy_store(BIN, CACHE_KIND)?;
     let agents = crate::agents::forget_store()?;
+    let marks = marks_store()?;
     forget_with(
         approval::platform_store(BIN).as_deref(),
-        &[&policy, &account, &cache, &agents],
+        &[&policy, &account, &cache, &agents, &marks],
         profile,
         remove,
     )

@@ -22,7 +22,7 @@ use mail_api::store::MailStore;
 use mail_mcp_core::journal::{FileJournal, Journal};
 use mail_mcp_core::jq::JqRunner;
 use mail_mcp_core::message_id::MessageIds;
-use mail_mcp_core::policy::Policy;
+use mail_mcp_core::policy::{Mark, Policy};
 use mail_mcp_core::policy_store::PolicySource;
 use mail_mcp_core::server::{MailServer, ServerConfig, StoreProvider, StoreSession};
 use mcp_kit::approval::{self, ApprovalStore};
@@ -35,8 +35,10 @@ pub const DEFAULT_PROFILE: &str = "default";
 /// Переменная окружения с профилем (`serve`, `call`, `connect`, `ui`).
 pub const PROFILE_ENV: &str = "MAIL_MCP_PROFILE";
 
-/// Чтение одобренной политики профиля.
+/// Чтение одобренных правил по ключу: правил группы ([`crate::groups`]).
 pub type PolicyLoader = Arc<dyn Fn(&str) -> LoadedValue<Policy> + Send + Sync>;
+/// Чтение ручных отметок профиля ([`crate::approved::load_marks`]).
+pub type MarksLoader = Arc<dyn Fn(&str) -> anyhow::Result<Vec<Mark>> + Send + Sync>;
 /// Чтение одобренных настроек ящика профиля.
 pub type AccountLoader = Arc<dyn Fn(&str) -> anyhow::Result<Option<AccountConfig>> + Send + Sync>;
 /// Одобрен ли кэш заголовков профиля ([`approved::load_header_cache`]).
@@ -46,7 +48,10 @@ pub type HeaderCacheLoader = Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + S
 #[derive(Clone)]
 pub struct Sources {
     pub credentials: Arc<dyn CredentialStore>,
+    /// Правила группы по имени группы.
     pub policy: PolicyLoader,
+    /// Отметки профиля: письма, разрешённые владельцем вне правил группы.
+    pub marks: MarksLoader,
     pub account: AccountLoader,
     pub header_cache: HeaderCacheLoader,
     pub imap: ImapOptions,
@@ -60,7 +65,8 @@ impl Sources {
     pub fn system() -> Self {
         Self {
             credentials: Arc::new(KeyringCredentialStore),
-            policy: Arc::new(approved::load_policy),
+            policy: Arc::new(approved::load_group_policy_loaded),
+            marks: Arc::new(approved::load_marks),
             account: Arc::new(approved::load_account),
             header_cache: Arc::new(approved::load_header_cache),
             imap: ImapOptions::default(),
@@ -80,10 +86,12 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Собирает сервер профиля `profile`. `approvals` — одобренные права (macOS), `None` —
-    /// платформа без одобрения.
+    /// Собирает сервер профиля `profile` с правилами группы `policy_key` (для `serve` —
+    /// группа связанного агента, для `call` — [`crate::groups::DEFAULT_GROUP`]).
+    /// `approvals` — одобренные права (macOS), `None` — платформа без одобрения.
     pub fn load(
         profile: &str,
+        policy_key: &str,
         repo: &ProfileRepo,
         approvals: Option<&dyn ApprovalStore>,
         sources: &Sources,
@@ -127,7 +135,12 @@ impl Setup {
             .map(|account| account.username.clone())
             .unwrap_or_default();
 
-        let policy = ApprovedPolicySource::new(profile, sources.policy.clone());
+        let policy = GroupPolicySource::new(
+            profile,
+            policy_key,
+            sources.policy.clone(),
+            sources.marks.clone(),
+        );
         if let Some(warning) = policy.initial_warning() {
             warnings.push(warning);
         }
@@ -282,21 +295,26 @@ fn prune_journal(journal: &FileJournal, retention_days: u32) {
     }
 }
 
-/// Политика из системного хранилища, прочитанная заново при каждом вызове инструмента:
-/// правила, изменённые в `mail-mcp ui`, действуют без перезапуска сервера. Нет политики или
-/// её не прочитать — минимальная (не видно ничего), с предупреждением в stderr, когда оно
-/// появляется или меняется.
-pub struct ApprovedPolicySource {
+/// Итоговая политика: правила группы (`policy_key` — имя группы) плюс отметки профиля.
+/// Читается заново при каждом вызове инструмента: правки в TUI действуют без перезапуска.
+/// Нет правил группы или их не прочитать — минимальная (не видно ничего), с
+/// предупреждением в stderr, когда оно появляется или меняется; не читаются отметки —
+/// они не действуют, тоже с предупреждением.
+pub struct GroupPolicySource {
     profile: String,
+    key: String,
     load: PolicyLoader,
+    marks: MarksLoader,
     last_warning: Mutex<Option<String>>,
 }
 
-impl ApprovedPolicySource {
-    pub fn new(profile: &str, load: PolicyLoader) -> Self {
+impl GroupPolicySource {
+    pub fn new(profile: &str, key: &str, load: PolicyLoader, marks: MarksLoader) -> Self {
         Self {
             profile: profile.to_owned(),
+            key: key.to_owned(),
             load,
+            marks,
             last_warning: Mutex::new(None),
         }
     }
@@ -304,9 +322,30 @@ impl ApprovedPolicySource {
     /// Читает политику при старте и возвращает предупреждение (для stderr), если она не
     /// одобрена; повторно это же предупреждение не выводится.
     fn initial_warning(&self) -> Option<String> {
-        let loaded = (self.load)(&self.profile);
-        self.remember(loaded.warning.clone());
-        loaded.warning
+        let (_, warning) = self.composite();
+        self.remember(warning.clone());
+        warning
+    }
+
+    /// Правила группы плюс отметки профиля.
+    fn composite(&self) -> (Policy, Option<String>) {
+        let group = (self.load)(&self.key);
+        let mut policy = group.value;
+        let mut warning = group.warning;
+        match (self.marks)(&self.profile) {
+            Ok(marks) => policy.marks = marks,
+            Err(err) => {
+                let marks_warning = format!(
+                    "marked messages of profile `{profile}` are not in effect ({err:#})",
+                    profile = self.profile
+                );
+                warning = Some(match warning {
+                    Some(warning) => format!("{warning}; {marks_warning}"),
+                    None => marks_warning,
+                });
+            }
+        }
+        (policy, warning)
     }
 
     /// Запоминает предупреждение; `true`, если оно новое.
@@ -323,15 +362,15 @@ impl ApprovedPolicySource {
     }
 }
 
-impl PolicySource for ApprovedPolicySource {
+impl PolicySource for GroupPolicySource {
     fn current(&self) -> Policy {
-        let loaded = (self.load)(&self.profile);
-        if self.remember(loaded.warning.clone())
-            && let Some(warning) = &loaded.warning
+        let (policy, warning) = self.composite();
+        if self.remember(warning.clone())
+            && let Some(warning) = &warning
         {
             tracing::warn!("{warning}");
         }
-        loaded.value
+        policy
     }
 }
 
@@ -533,6 +572,7 @@ mod tests {
     ) -> Sources {
         Sources {
             credentials: Arc::new(MemoryCredentialStore::default()),
+            marks: Arc::new(|_profile: &str| Ok(Vec::new())),
             policy: Arc::new(move |_profile: &str| match policy.lock().unwrap().clone() {
                 Some(value) => LoadedValue {
                     value,
@@ -540,7 +580,11 @@ mod tests {
                 },
                 None => LoadedValue {
                     value: Policy::default(),
-                    warning: Some("no approved policy".into()),
+                    warning: Some(
+                        "no approved rules for group `default`; no messages are visible to the \
+                         agent"
+                            .into(),
+                    ),
                 },
             }),
             account: Arc::new(move |_profile: &str| Ok(account.lock().unwrap().clone())),
@@ -561,17 +605,18 @@ mod tests {
     #[test]
     fn starts_without_profile_and_approvals() {
         let dir = tempfile::tempdir().unwrap();
-        let setup = Setup::load("work", &repo(dir.path()), None, &empty_sources()).unwrap();
+        let setup =
+            Setup::load("work", "default", &repo(dir.path()), None, &empty_sources()).unwrap();
         assert_eq!(setup.config.profile, "work");
         assert_eq!(setup.config.mailbox, "");
         assert!(setup.config.authserv_ids.is_empty());
         assert!(!setup.config.allowed_dirs.is_empty());
         let text = setup.warnings.join("\n");
         assert!(text.contains("does not exist"), "{text}");
-        assert!(text.contains("no approved policy"), "{text}");
+        assert!(text.contains("no approved rules"), "{text}");
         // Минимальная политика: не видно ничего.
         assert_eq!(setup.policy.current(), Policy::default());
-        assert!(Setup::load("a b", &repo(dir.path()), None, &empty_sources()).is_err());
+        assert!(Setup::load("a b", "default", &repo(dir.path()), None, &empty_sources()).is_err());
     }
 
     #[test]
@@ -579,7 +624,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut sources = empty_sources();
         sources.account = Arc::new(|_: &str| anyhow::bail!("keychain is locked"));
-        let setup = Setup::load("work", &repo(dir.path()), None, &sources).unwrap();
+        let setup = Setup::load("work", "default", &repo(dir.path()), None, &sources).unwrap();
         assert!(setup.config.authserv_ids.is_empty());
         assert!(setup.warnings.join("\n").contains("locked"));
     }
@@ -595,7 +640,7 @@ mod tests {
             Arc::new(Mutex::new(Some(Policy::default()))),
             Arc::new(Mutex::new(Some(account("imap.yandex.ru")))),
         );
-        let setup = Setup::load("work", &repo, None, &sources).unwrap();
+        let setup = Setup::load("work", "default", &repo, None, &sources).unwrap();
         // Адрес — из одобренных настроек, а не из profiles.toml; доверенные `authserv-id`
         // не фиксируются при старте, а берутся на каждом вызове (`session`).
         assert_eq!(setup.config.mailbox, "me@example.com");
@@ -670,7 +715,7 @@ mod tests {
         let repo = repo(dir.path());
         let sources = empty_sources();
         // Без одобренного ящика ключ не создаётся.
-        Setup::load("work", &repo, None, &sources).unwrap();
+        Setup::load("work", "default", &repo, None, &sources).unwrap();
         assert!(
             sources
                 .credentials
@@ -682,7 +727,7 @@ mod tests {
             account: Arc::new(|_profile: &str| Ok(Some(account("imap.example.com")))),
             ..sources
         };
-        let first = Setup::load("work", &repo, None, &sources).unwrap();
+        let first = Setup::load("work", "default", &repo, None, &sources).unwrap();
         let reference = mail_api::message::MessageRef {
             folder: "INBOX".into(),
             uid_validity: 7,
@@ -690,7 +735,7 @@ mod tests {
         };
         let id = first.config.message_ids.encode(&reference);
         // Следующий процесс (`mail-mcp call`) с тем же хранилищем принимает тот же id.
-        let second = Setup::load("work", &repo, None, &sources).unwrap();
+        let second = Setup::load("work", "default", &repo, None, &sources).unwrap();
         assert_eq!(
             second.config.message_ids.decode(&id),
             Some(reference.clone())
@@ -707,7 +752,7 @@ mod tests {
             .credentials
             .delete("work", SecretKind::MessageIdKey)
             .unwrap();
-        let third = Setup::load("work", &repo, None, &sources).unwrap();
+        let third = Setup::load("work", "default", &repo, None, &sources).unwrap();
         assert_eq!(third.config.message_ids.decode(&id), None);
     }
 
@@ -718,7 +763,7 @@ mod tests {
         let mut profile = Profile::new(account("imap.yandex.ru"));
         profile.header_cache = true;
         repo.save("work", &profile).unwrap();
-        let setup = Setup::load("work", &repo, None, &empty_sources()).unwrap();
+        let setup = Setup::load("work", "default", &repo, None, &empty_sources()).unwrap();
         assert!(
             setup.warnings.iter().any(|w| w.contains("did not approve")),
             "{:?}",
@@ -752,7 +797,7 @@ mod tests {
                 count: None,
             })
             .unwrap();
-        let setup = Setup::load("work", &repo, None, &empty_sources()).unwrap();
+        let setup = Setup::load("work", "default", &repo, None, &empty_sources()).unwrap();
         assert!(
             setup.warnings.join("\n").contains("journal_retention_days"),
             "{:?}",
@@ -776,13 +821,13 @@ mod tests {
         let sources = empty_sources();
 
         // Linux и Windows: одобрения нет, каталоги профиля действуют.
-        let setup = Setup::load("work", &repo, None, &sources).unwrap();
+        let setup = Setup::load("work", "default", &repo, None, &sources).unwrap();
         let allowed = canonical(&allowed);
         assert!(setup.config.allowed_dirs.contains(&allowed));
 
         // macOS без одобрения: каталоги профиля не действуют, сервер предупреждает.
         let approvals = MemoryApprovals::default();
-        let setup = Setup::load("work", &repo, Some(&approvals), &sources).unwrap();
+        let setup = Setup::load("work", "default", &repo, Some(&approvals), &sources).unwrap();
         assert!(!setup.config.allowed_dirs.contains(&allowed));
         assert!(setup.warnings.join("\n").contains("not approved"));
 
@@ -790,7 +835,7 @@ mod tests {
             "work".into(),
             ProfileAccess::new(mcp_kit::AccessLevel::Read, vec![allowed.clone()]),
         );
-        let setup = Setup::load("work", &repo, Some(&approvals), &sources).unwrap();
+        let setup = Setup::load("work", "default", &repo, Some(&approvals), &sources).unwrap();
         assert!(setup.config.allowed_dirs.contains(&allowed));
 
         // Одобрен только вложенный каталог: в файле шире — действует пересечение.
@@ -801,7 +846,7 @@ mod tests {
             "work".into(),
             ProfileAccess::new(mcp_kit::AccessLevel::Read, vec![sub.clone()]),
         );
-        let setup = Setup::load("work", &repo, Some(&approvals), &sources).unwrap();
+        let setup = Setup::load("work", "default", &repo, Some(&approvals), &sources).unwrap();
         assert!(setup.config.allowed_dirs.contains(&sub));
         assert!(!setup.config.allowed_dirs.contains(&allowed));
         assert!(setup.warnings.join("\n").contains("only"));
@@ -818,7 +863,7 @@ mod tests {
             "[profiles.work]\nhost = \"h\"\nusername = \"u\"\nallow_path = [\"mail\"]\n",
         )
         .unwrap();
-        let setup = Setup::load("work", &repo, None, &empty_sources()).unwrap();
+        let setup = Setup::load("work", "default", &repo, None, &empty_sources()).unwrap();
         assert_eq!(setup.config.allowed_dirs, default_dirs());
         assert!(setup.warnings.join("\n").contains("are invalid"));
     }
@@ -826,11 +871,15 @@ mod tests {
     #[test]
     fn policy_is_read_on_every_call() {
         let policy = Arc::new(Mutex::new(None));
-        let source =
-            ApprovedPolicySource::new("work", sources(policy.clone(), Arc::default()).policy);
+        let source = GroupPolicySource::new(
+            "work",
+            "default",
+            sources(policy.clone(), Arc::default()).policy,
+            Arc::new(|_: &str| Ok(Vec::new())),
+        );
         assert_eq!(
             source.initial_warning().as_deref(),
-            Some("no approved policy")
+            Some("no approved rules for group `default`; no messages are visible to the agent")
         );
         assert_eq!(source.current(), Policy::default());
         let all = Policy {
@@ -841,6 +890,41 @@ mod tests {
         assert_eq!(source.current(), all);
         *policy.lock().unwrap() = None;
         assert_eq!(source.current(), Policy::default());
+    }
+
+    #[test]
+    fn marks_follow_the_profile_on_every_call() {
+        let marks = Arc::new(Mutex::new(Vec::new()));
+        let source = GroupPolicySource::new(
+            "work",
+            "default",
+            sources(
+                Arc::new(Mutex::new(Some(Policy {
+                    mode: Mode::All,
+                    ..Policy::default()
+                }))),
+                Arc::default(),
+            )
+            .policy,
+            {
+                let marks = marks.clone();
+                Arc::new(move |_: &str| Ok(marks.lock().unwrap().clone()))
+            },
+        );
+        // «Можно всё» без отметок; отметка добавляется в TUI и действует без перезапуска.
+        assert_eq!(source.current().marks, Vec::new());
+        *marks.lock().unwrap() = vec![Mark {
+            id: "m1".into(),
+            kind: mail_mcp_core::policy::MarkKind::Thread,
+            label: "Thread".into(),
+            thread_root: None,
+            messages: Vec::new(),
+            follow_replies: false,
+            created: 0,
+        }];
+        let current = source.current();
+        assert_eq!(current.marks.len(), 1);
+        assert_eq!(current.mode, Mode::All);
     }
 
     #[tokio::test]
