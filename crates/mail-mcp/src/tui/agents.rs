@@ -69,11 +69,16 @@ pub fn entry_line(entry: &AgentEntry) -> String {
     } else {
         super::journal::format_time(entry.record.last_seen as i64)
     };
+    let group = match &entry.group {
+        Some(group) => format!("  → {group}"),
+        None => String::new(),
+    };
     format!(
-        " {marker} {:<20} {:<44} {}{}",
+        " {marker} {:<20} {:<44} {}{}{}",
         entry.key,
         exe,
         seen,
+        group,
         if entry.record.known {
             String::new()
         } else {

@@ -143,8 +143,8 @@ impl Detail {
     }
 }
 
-/// Что вводится в строке ввода.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Что вводится в строке ввода. `Copy` нет: часть вариантов несёт данные.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputPurpose {
     NewProfile,
     Mailbox(Row),
@@ -163,6 +163,10 @@ pub enum InputPurpose {
     ImportRules,
     /// Имя новой группы правил.
     NewGroup,
+    /// Привязать агента к группе (агент — ключ из `agents.toml`).
+    BindGroup {
+        agent: String,
+    },
 }
 
 /// Действие после подтверждения.
@@ -832,11 +836,12 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => return self.agents_move(-1),
             KeyCode::Down | KeyCode::Char('j') => return self.agents_move(1),
             KeyCode::Char('g') | KeyCode::Enter => return self.tab_on_enter(),
-            KeyCode::Char(' ') => {
+            KeyCode::Char(' ') | KeyCode::Char('b') => {
                 let Some(entry) = view.selected_entry().cloned() else {
                     return Command::None;
                 };
                 let profile = detail.name.clone();
+                // Связки остальных агентов остаются как были.
                 let mut bindings: Vec<crate::agents::Binding> = view
                     .entries
                     .iter()
@@ -849,16 +854,23 @@ impl App {
                         })
                     })
                     .collect();
-                if entry.group.is_some() {
+                if key.code == KeyCode::Char(' ') && entry.group.is_some() {
+                    // Space у связанного агента — отозвать доступ.
                     bindings.retain(|binding| binding.agent != entry.key);
-                } else {
-                    // Связка с группой по умолчанию; выбрать другую группу можно потом.
-                    bindings.push(crate::agents::Binding {
-                        agent: entry.key.clone(),
-                        group: crate::groups::DEFAULT_GROUP.to_owned(),
-                    });
+                    return Command::SaveAgents { profile, bindings };
                 }
-                return Command::SaveAgents { profile, bindings };
+                // Новый агент или `b` — спросить группу. `b` у связанного — сменить.
+                let purpose = InputPurpose::BindGroup {
+                    agent: entry.key.clone(),
+                };
+                let prefill = entry
+                    .group
+                    .clone()
+                    .or_else(|| self.groups.selected_name())
+                    .unwrap_or_else(|| crate::groups::DEFAULT_GROUP.to_owned());
+                let input = TextInput::new(format!("group for agent `{}`", entry.key), prefill);
+                self.input(purpose, input);
+                return Command::None;
             }
             KeyCode::Char('x') | KeyCode::Delete => {
                 let Some(entry) = view.selected_entry().cloned() else {
@@ -1513,6 +1525,51 @@ impl App {
     fn submit(&mut self, purpose: InputPurpose, mut input: TextInput) -> Command {
         match purpose {
             InputPurpose::NewProfile => return self.new_profile(input.value().trim()),
+            InputPurpose::BindGroup { agent } => {
+                let Some(profile) = self.require_saved() else {
+                    return Command::None;
+                };
+                let group = input.value().trim().to_owned();
+                if let Err(err) = crate::groups::validate_group_name(&group) {
+                    self.set_status(err.to_string());
+                    return Command::None;
+                }
+                let Some(names) = &self.groups.names else {
+                    self.set_status("groups are not loaded yet: press g and try again");
+                    return Command::None;
+                };
+                let Ok(names) = names else {
+                    self.set_status("groups are not loaded: cannot check the group");
+                    return Command::None;
+                };
+                if !names.iter().any(|(name, _)| name == &group) {
+                    self.set_status(format!(
+                        "group `{group}` does not exist: create it on the Groups tab (n)"
+                    ));
+                    return Command::None;
+                }
+                let mut bindings: Vec<crate::agents::Binding> = self
+                    .detail
+                    .as_ref()
+                    .map(|d| {
+                        d.agents
+                            .entries
+                            .iter()
+                            .flatten()
+                            .flat_map(|e| e.iter())
+                            .filter_map(|e| {
+                                e.group.clone().map(|group| crate::agents::Binding {
+                                    agent: e.key.clone(),
+                                    group,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                bindings.retain(|binding| binding.agent != agent);
+                bindings.push(crate::agents::Binding { agent, group });
+                return Command::SaveAgents { profile, bindings };
+            }
             InputPurpose::NewGroup => {
                 let name = input.value().trim().to_owned();
                 if let Err(err) = crate::groups::validate_group_name(&name) {
@@ -1580,7 +1637,8 @@ impl App {
                 detail.journal.sender = text.trim().to_owned();
                 return self.tab_on_enter();
             }
-            InputPurpose::NewGroup
+            InputPurpose::BindGroup { .. }
+            | InputPurpose::NewGroup
             | InputPurpose::NewProfile
             | InputPurpose::Secret(_)
             | InputPurpose::Retention

@@ -115,8 +115,8 @@ fn key_hints(app: &App) -> &'static str {
              · e erase cache · ← back"
         }
         (None, Focus::Details, Tab::Agents) => {
-            "↑↓ agent · Space grant/revoke · f repair registration · x remove record · g refresh \
-             · ← back"
+            "↑↓ agent · Space grant/revoke · b group · f repair registration · x remove record · \
+             g refresh · ← back"
         }
     }
 }
@@ -330,8 +330,46 @@ fn draw_groups(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
     let problems = editor.draft.validate();
     let warnings = editor.draft.warnings();
     let check_height = (problems.len() + warnings.len()).clamp(1, 8) as u16 + 2;
-    let [main, checks] =
-        Layout::vertical([Constraint::Min(4), Constraint::Length(check_height)]).areas(area);
+    let [groups_strip, main, checks] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(4),
+        Constraint::Length(check_height),
+    ])
+    .areas(area);
+    // Полоса групп: видно, какая группа открыта, — переключение `[` / `]`.
+    match &app.groups.names {
+        Some(Ok(names)) if !names.is_empty() => {
+            let spans: Vec<Span<'_>> = names
+                .iter()
+                .enumerate()
+                .flat_map(|(index, (name, saved))| {
+                    let mut span = if index == app.groups.selected {
+                        Span::from(format!(" {name} ")).bold().reversed()
+                    } else {
+                        Span::from(format!(" {name} "))
+                    };
+                    if !saved {
+                        // Группа создана, но правила ещё не сохранены.
+                        span = span.style(Style::new().dim());
+                    }
+                    let separator = Span::from("·").dim();
+                    vec![span, separator]
+                })
+                .collect();
+            let mut line = Line::from(spans);
+            // Последний разделитель убираем.
+            line.spans.pop();
+            frame.render_widget(Paragraph::new(line), groups_strip);
+        }
+        Some(Ok(_)) => frame.render_widget(
+            Paragraph::new(" no groups yet: press n to create one").dim(),
+            groups_strip,
+        ),
+        Some(Err(err)) => {
+            frame.render_widget(Paragraph::new(format!(" {err}")).red(), groups_strip)
+        }
+        None => frame.render_widget(Paragraph::new(" Loading…").dim(), groups_strip),
+    }
     let lines = match editor.view {
         View::List { selected } => rules_list_lines(app, editor, selected),
         View::Rule { rule, selected } => rule_lines(app, editor, rule, selected),
