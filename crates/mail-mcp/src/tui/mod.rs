@@ -232,7 +232,7 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
                     .names
                     .as_ref()
                     .and_then(|names| names.as_ref().ok())
-                    .and_then(|names| names.iter().position(|(group, _)| group == &name))
+                    .and_then(|names| names.iter().position(|tab| tab.name == name))
                 {
                     app.groups.selected = index;
                 }
@@ -263,6 +263,8 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
                 // Отказ владельца: прежние права действуют.
                 Err(err) => app.set_status(format!("not saved, the previous agents apply: {err}")),
             }
+            // Связанные группы попали в манифест — полоса групп обновляется тоже.
+            app.set_groups(backend.groups());
             app.set_agents(&profile, backend.agents(&profile));
         }
         Command::ForgetAgent { profile, key } => match backend.forget_agent(&key) {
@@ -602,8 +604,12 @@ mod tests {
         fn load_group(&self, _profile: &str, _group: &str) -> Result<Option<Policy>, String> {
             Ok(Some(Policy::default()))
         }
-        fn groups(&self) -> Result<Vec<(String, bool)>, String> {
-            Ok(vec![("default".to_owned(), true)])
+        fn groups(&self) -> Result<Vec<super::app::GroupTab>, String> {
+            Ok(vec![super::app::GroupTab {
+                name: "default".to_owned(),
+                saved: true,
+                referenced: false,
+            }])
         }
         fn add_group(&self, name: &str) -> Result<(), String> {
             self.call(format!("add_group {name}"));

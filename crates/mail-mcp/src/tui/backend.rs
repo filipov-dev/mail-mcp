@@ -22,6 +22,7 @@ use mcp_kit::approval;
 use mcp_kit::approval::policy::PolicyStore as _;
 use mcp_kit::registrations::{self, ConfigPaths, Registration};
 
+use super::app::GroupTab;
 use super::input::SecretText;
 use super::mailbox::Credentials;
 use super::marks::thread_searches;
@@ -107,8 +108,10 @@ pub trait Backend {
     /// Одобренные правила группы вместе с отметками профиля (для редактора);
     /// `None` — правил ещё нет (группа пустая).
     fn load_group(&self, profile: &str, group: &str) -> Result<Option<Policy>, String>;
-    /// Имена групп из манифеста с признаком «правила сохранены».
-    fn groups(&self) -> Result<Vec<(String, bool)>, String>;
+    /// Все группы: манифест (`groups.toml`) плюс группы, на которые ссылаются связки
+    /// (например, `default` из прежних версий, живущий только в хранилище). Признаки —
+    /// «правила сохранены» и «на группу есть связка агента».
+    fn groups(&self) -> Result<Vec<GroupTab>, String>;
     /// Добавляет группу в манифест (правила сохранит редактор).
     fn add_group(&self, name: &str) -> Result<(), String>;
     /// Удаляет группу: манифест и правила; запрещено, пока на неё ссылаются связки.
@@ -369,18 +372,35 @@ impl Backend for SystemBackend {
         }))
     }
 
-    fn groups(&self) -> Result<Vec<(String, bool)>, String> {
+    fn groups(&self) -> Result<Vec<GroupTab>, String> {
         let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
-        let names: Vec<(String, bool)> = registry
-            .list()
-            .map_err(chain)?
-            .into_keys()
+        let manifest = registry.list().map_err(chain)?;
+        // Группы из связок всех профилей: ссылаются на правила в хранилище, даже если
+        // записи в манифесте нет (например, `default` создан старой версией).
+        let bindings_store = crate::agents::forget_store().map_err(chain)?;
+        let mut referenced = std::collections::BTreeSet::new();
+        for profile in self.repo.list().map_err(chain)?.into_keys() {
+            for binding in
+                crate::agents::load_bindings_with(&bindings_store, &profile).map_err(chain)?
+            {
+                for group in &binding.groups {
+                    referenced.insert(group.clone());
+                }
+            }
+        }
+        let mut names: std::collections::BTreeSet<String> = manifest.keys().cloned().collect();
+        names.extend(referenced.iter().cloned());
+        Ok(names
+            .into_iter()
             .map(|name| {
                 let saved = approved::load_group_policy(&name).ok().flatten().is_some();
-                (name, saved)
+                GroupTab {
+                    referenced: referenced.contains(&name),
+                    name,
+                    saved,
+                }
             })
-            .collect();
-        Ok(names)
+            .collect())
     }
 
     fn add_group(&self, name: &str) -> Result<(), String> {
@@ -401,10 +421,10 @@ impl Backend for SystemBackend {
             for binding in
                 crate::agents::load_bindings_with(&bindings_store, &profile).map_err(chain)?
             {
-                if binding.group == name {
+                if binding.groups.iter().any(|group| group == name) {
                     return Err(format!(
                         "the group `{name}` is used by the agent `{}` of profile `{profile}`; \
-                         unbind it first",
+                         uncheck it first",
                         binding.agent
                     ));
                 }
@@ -468,7 +488,19 @@ impl Backend for SystemBackend {
         profile: &str,
         bindings: &[crate::agents::Binding],
     ) -> Result<Saved, String> {
-        crate::agents::save_bindings(profile, bindings.to_vec()).map_err(chain)
+        let saved = crate::agents::save_bindings(profile, bindings.to_vec()).map_err(chain)?;
+        // Связанные группы попадают в манифест: они видны и переключаются на вкладке
+        // Groups, даже если запись о них появилась раньше самой группы (`default`
+        // прежних версий). Манифест — только имена, одобрения не нужно.
+        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|span| span.as_secs())
+            .unwrap_or(0);
+        for group in bindings.iter().flat_map(|binding| &binding.groups) {
+            registry.add(group, now).map_err(chain)?;
+        }
+        Ok(saved)
     }
 
     fn forget_agent(&self, key: &str) -> Result<bool, String> {

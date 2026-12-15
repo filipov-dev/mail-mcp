@@ -116,7 +116,7 @@ pub fn run(
         .into_iter()
         .map(|agent| Binding {
             agent,
-            group: groups::DEFAULT_GROUP.to_owned(),
+            groups: vec![groups::DEFAULT_GROUP.to_owned()],
         })
         .collect();
     crate::agents::rewrite_bindings_raw(agents_store, profile, &bindings)
@@ -197,11 +197,11 @@ mod tests {
             vec![
                 Binding {
                     agent: "claude".into(),
-                    group: "default".into()
+                    groups: vec!["default".into()]
                 },
                 Binding {
                     agent: "codex".into(),
-                    group: "default".into()
+                    groups: vec!["default".into()]
                 },
             ]
         );
@@ -256,7 +256,7 @@ mod tests {
             crate::agents::load_bindings_with(&agents, "work").unwrap(),
             vec![Binding {
                 agent: "claude".into(),
-                group: "default".into()
+                groups: vec!["default".into()]
             }]
         );
         // Правил у группы нет: агенту не видно ничего, пока владелец не сохранит правила.
@@ -298,7 +298,7 @@ mod tests {
             "work",
             &[Binding {
                 agent: "claude".into(),
-                group: "news".into(),
+                groups: vec!["news".into()],
             }],
         )
         .unwrap();

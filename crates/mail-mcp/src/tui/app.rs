@@ -163,10 +163,6 @@ pub enum InputPurpose {
     ImportRules,
     /// Имя новой группы правил.
     NewGroup,
-    /// Привязать агента к группе (агент — ключ из `agents.toml`).
-    BindGroup {
-        agent: String,
-    },
 }
 
 /// Действие после подтверждения.
@@ -384,16 +380,28 @@ pub fn saved_message(what: &str, saved: Saved) -> String {
     }
 }
 
-/// Состояние списка групп на вкладке Groups.
+/// Одна группа в полосе вкладки Groups и в галочках агентов.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupTab {
+    pub name: String,
+    /// Правила группы сохранены в системном хранилище.
+    pub saved: bool,
+    /// На группу ссылается связка какого-то агента: удалить её нельзя, пока ссылка есть.
+    pub referenced: bool,
+}
+
+/// Состояние списка групп на вкладке Groups. Список — манифест (`groups.toml`) плюс все
+/// группы, на которые ссылаются связки (например, `default` из прежних версий): видно всё,
+/// что существует.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupsUI {
     /// `None` — ещё не загружено.
-    pub names: Option<Result<Vec<(String, bool)>, String>>,
+    pub names: Option<Result<Vec<GroupTab>, String>>,
     pub selected: usize,
 }
 
 impl GroupsUI {
-    pub fn set_names(&mut self, names: Result<Vec<(String, bool)>, String>) {
+    pub fn set_names(&mut self, names: Result<Vec<GroupTab>, String>) {
         self.names = Some(names);
         self.selected = self.selected.min(self.len().saturating_sub(1));
     }
@@ -413,8 +421,16 @@ impl GroupsUI {
     /// Выбранная группа; без групп — группа по умолчанию.
     pub fn selected_name(&self) -> Option<String> {
         match &self.names {
-            Some(Ok(names)) => names.get(self.selected).map(|(name, _)| name.clone()),
+            Some(Ok(names)) => names.get(self.selected).map(|tab| tab.name.clone()),
             _ => None,
+        }
+    }
+
+    /// Имена всех известных групп: для галочек агента.
+    pub fn all_names(&self) -> Vec<String> {
+        match &self.names {
+            Some(Ok(names)) => names.iter().map(|tab| tab.name.clone()).collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -656,7 +672,7 @@ impl App {
         }
     }
 
-    pub fn set_groups(&mut self, names: Result<Vec<(String, bool)>, String>) {
+    pub fn set_groups(&mut self, names: Result<Vec<GroupTab>, String>) {
         self.groups.set_names(names);
     }
 
@@ -812,7 +828,10 @@ impl App {
             self.focus = Focus::Profiles;
             return Command::None;
         };
-        let at_top = !(self.tab == Tab::Groups && !matches!(detail.policy.view, View::List { .. }));
+        // Esc и ← идут к профилям только с верхнего уровня вкладки: у правил — список,
+        // у агентов — закрытые галочки групп.
+        let at_top = !(self.tab == Tab::Groups && !matches!(detail.policy.view, View::List { .. }))
+            && !(self.tab == Tab::Agents && detail.agents.groups.is_some());
         if at_top && matches!(key.code, KeyCode::Esc | KeyCode::Left) {
             self.focus = Focus::Profiles;
             return Command::None;
@@ -825,61 +844,42 @@ impl App {
         }
     }
 
-    /// Вкладка Agents: `space` выдаёт или отзывает права выбранному агенту, `x` удаляет
-    /// запись из списка, `g` перечитывает.
+    /// Вкладка Agents: `Enter` или `Space` открывает галочки групп выбранного агента,
+    /// `x` удаляет запись из списка, `g` перечитывает.
     fn agents_key(&mut self, key: KeyEvent) -> Command {
         let Some(detail) = self.detail.as_ref() else {
             return Command::None;
         };
-        let view = &detail.agents;
+        let checklist_open = detail.agents.groups.is_some();
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => return self.agents_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => return self.agents_move(1),
-            KeyCode::Char('g') | KeyCode::Enter => return self.tab_on_enter(),
-            KeyCode::Char(' ') | KeyCode::Char('b') => {
-                let Some(entry) = view.selected_entry().cloned() else {
-                    return Command::None;
-                };
-                let profile = detail.name.clone();
-                // Связки остальных агентов остаются как были.
-                let mut bindings: Vec<crate::agents::Binding> = view
-                    .entries
-                    .iter()
-                    .flatten()
-                    .flat_map(|entries| entries.iter())
-                    .filter_map(|entry| {
-                        entry.group.clone().map(|group| crate::agents::Binding {
-                            agent: entry.key.clone(),
-                            group,
-                        })
-                    })
-                    .collect();
-                if key.code == KeyCode::Char(' ') && entry.group.is_some() {
-                    // Space у связанного агента — отозвать доступ.
-                    bindings.retain(|binding| binding.agent != entry.key);
-                    return Command::SaveAgents { profile, bindings };
-                }
-                // Новый агент или `b` — спросить группу. `b` у связанного — сменить.
-                let purpose = InputPurpose::BindGroup {
-                    agent: entry.key.clone(),
-                };
-                let prefill = entry
-                    .group
-                    .clone()
-                    .or_else(|| self.groups.selected_name())
-                    .unwrap_or_else(|| crate::groups::DEFAULT_GROUP.to_owned());
-                let input = TextInput::new(format!("group for agent `{}`", entry.key), prefill);
-                self.input(purpose, input);
-                return Command::None;
-            }
-            KeyCode::Char('x') | KeyCode::Delete => {
-                let Some(entry) = view.selected_entry().cloned() else {
+            KeyCode::Char('g') => return self.tab_on_enter(),
+            KeyCode::Char('x') | KeyCode::Delete if !checklist_open => {
+                let Some(entry) = self
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.agents.selected_entry().cloned())
+                else {
                     return Command::None;
                 };
                 return Command::ForgetAgent {
                     profile: detail.name.clone(),
                     key: entry.key,
                 };
+            }
+            _ => {}
+        }
+        if checklist_open {
+            return self.checklist_key(key);
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.agents_move(-1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.agents_move(1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                self.open_checklist();
             }
             // Ремонт следующей проблемной регистрации этого профиля (или сироты).
             KeyCode::Char('f') => {
@@ -909,6 +909,118 @@ impl App {
             _ => {}
         }
         Command::None
+    }
+
+    /// Галочки групп открытого агента: `↑↓` двигает курсор, `Space` отмечает, `s`
+    /// сохраняет (расширение — одобрение владельца), `Esc` закрывает без сохранения.
+    fn checklist_key(&mut self, key: KeyEvent) -> Command {
+        // Что сделать после клавиши и что написать в строке состояния.
+        enum ChecklistAction {
+            Navigate,
+            Toggle(&'static str),
+            Save,
+            Discard,
+        }
+        let action = {
+            let Some(detail) = self.detail.as_mut() else {
+                return Command::None;
+            };
+            let Some(checklist) = detail.agents.groups.as_mut() else {
+                return Command::None;
+            };
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    checklist.move_cursor(-1);
+                    ChecklistAction::Navigate
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    checklist.move_cursor(1);
+                    ChecklistAction::Navigate
+                }
+                KeyCode::Char(' ') => {
+                    checklist.toggle();
+                    if checklist.any_checked() {
+                        ChecklistAction::Toggle(
+                            "s to save (Touch ID or your password asks only when access grows)",
+                        )
+                    } else {
+                        ChecklistAction::Toggle(
+                            "s to revoke all groups of this agent (no approval needed)",
+                        )
+                    }
+                }
+                KeyCode::Char('s') | KeyCode::Enter => ChecklistAction::Save,
+                KeyCode::Esc => ChecklistAction::Discard,
+                _ => ChecklistAction::Navigate,
+            }
+        };
+        match action {
+            ChecklistAction::Navigate => {}
+            ChecklistAction::Toggle(status) => self.set_status(status),
+            ChecklistAction::Save => return self.save_checklist(),
+            ChecklistAction::Discard => {
+                if let Some(detail) = self.detail.as_mut() {
+                    detail.agents.groups = None;
+                }
+                self.set_status("changes discarded");
+            }
+        }
+        Command::None
+    }
+
+    /// Открывает галочки групп выбранного агента: все известные группы, отмечены те,
+    /// что в его связке.
+    fn open_checklist(&mut self) -> Command {
+        let names = self.groups.all_names();
+        if names.is_empty() {
+            self.set_status("no groups yet: create one on the Groups tab (n)");
+            return Command::None;
+        }
+        let Some(detail) = self.detail.as_mut() else {
+            return Command::None;
+        };
+        detail.agents.open_groups(&names);
+        Command::None
+    }
+
+    /// Связки: выбранный агент — по галочкам, остальные — как были.
+    fn save_checklist(&mut self) -> Command {
+        let Some(profile) = self.require_saved() else {
+            return Command::None;
+        };
+        let Some(detail) = self.detail.as_ref() else {
+            return Command::None;
+        };
+        let Some(checklist) = &detail.agents.groups else {
+            return Command::None;
+        };
+        let selected = checklist.agent.clone();
+        let mut bindings: Vec<crate::agents::Binding> = detail
+            .agents
+            .entries
+            .iter()
+            .flatten()
+            .flat_map(|entries| entries.iter())
+            .map(|entry| crate::agents::Binding {
+                agent: entry.key.clone(),
+                groups: entry.groups.clone(),
+            })
+            .filter(|binding| !binding.groups.is_empty())
+            .collect();
+        bindings.retain(|binding| binding.agent != selected);
+        let groups = checklist.checked_names();
+        if !groups.is_empty() {
+            bindings.push(crate::agents::Binding {
+                agent: selected,
+                groups,
+            });
+        }
+        // Черновик закроет `set_agents` после сохранения; при отказе владельца галочки
+        // открываются заново.
+        if let Some(detail) = self.detail.as_mut() {
+            detail.agents.groups = None;
+        }
+        Command::SaveAgents { profile, bindings }
     }
 
     fn agents_move(&mut self, delta: isize) -> Command {
@@ -1525,51 +1637,6 @@ impl App {
     fn submit(&mut self, purpose: InputPurpose, mut input: TextInput) -> Command {
         match purpose {
             InputPurpose::NewProfile => return self.new_profile(input.value().trim()),
-            InputPurpose::BindGroup { agent } => {
-                let Some(profile) = self.require_saved() else {
-                    return Command::None;
-                };
-                let group = input.value().trim().to_owned();
-                if let Err(err) = crate::groups::validate_group_name(&group) {
-                    self.set_status(err.to_string());
-                    return Command::None;
-                }
-                let Some(names) = &self.groups.names else {
-                    self.set_status("groups are not loaded yet: press g and try again");
-                    return Command::None;
-                };
-                let Ok(names) = names else {
-                    self.set_status("groups are not loaded: cannot check the group");
-                    return Command::None;
-                };
-                if !names.iter().any(|(name, _)| name == &group) {
-                    self.set_status(format!(
-                        "group `{group}` does not exist: create it on the Groups tab (n)"
-                    ));
-                    return Command::None;
-                }
-                let mut bindings: Vec<crate::agents::Binding> = self
-                    .detail
-                    .as_ref()
-                    .map(|d| {
-                        d.agents
-                            .entries
-                            .iter()
-                            .flatten()
-                            .flat_map(|e| e.iter())
-                            .filter_map(|e| {
-                                e.group.clone().map(|group| crate::agents::Binding {
-                                    agent: e.key.clone(),
-                                    group,
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                bindings.retain(|binding| binding.agent != agent);
-                bindings.push(crate::agents::Binding { agent, group });
-                return Command::SaveAgents { profile, bindings };
-            }
             InputPurpose::NewGroup => {
                 let name = input.value().trim().to_owned();
                 if let Err(err) = crate::groups::validate_group_name(&name) {
@@ -1637,8 +1704,7 @@ impl App {
                 detail.journal.sender = text.trim().to_owned();
                 return self.tab_on_enter();
             }
-            InputPurpose::BindGroup { .. }
-            | InputPurpose::NewGroup
+            InputPurpose::NewGroup
             | InputPurpose::NewProfile
             | InputPurpose::Secret(_)
             | InputPurpose::Retention
@@ -1756,6 +1822,28 @@ pub(crate) mod tests {
             credentials: Credentials::default(),
             dirs_note: None,
             header_cache_approved: Some(false),
+        }
+    }
+
+    fn agent_entry(key: &str, groups: &[&str]) -> crate::agents::AgentEntry {
+        crate::agents::AgentEntry {
+            key: key.into(),
+            record: crate::agents::AgentRecord {
+                exe: None,
+                chain: Vec::new(),
+                known: true,
+                first_seen: 1,
+                last_seen: 1,
+            },
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        }
+    }
+
+    pub(crate) fn default_group() -> super::GroupTab {
+        super::GroupTab {
+            name: "default".into(),
+            saved: true,
+            referenced: false,
         }
     }
 
@@ -1914,7 +2002,7 @@ pub(crate) mod tests {
     fn switching_profiles_with_unsaved_rules_asks_first() {
         let mut app = app_with(&["home", "work"]);
         app.tab = Tab::Groups;
-        app.groups.set_names(Ok(vec![("default".into(), true)]));
+        app.groups.set_names(Ok(vec![default_group()]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Char('a')));
         assert!(app.is_dirty());
@@ -1936,7 +2024,7 @@ pub(crate) mod tests {
     fn allow_all_is_confirmed_then_saved() {
         let mut app = app_with(&["work"]);
         app.tab = Tab::Groups;
-        app.groups.set_names(Ok(vec![("default".into(), true)]));
+        app.groups.set_names(Ok(vec![default_group()]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Enter));
         let Some(Prompt::Confirm { lines, .. }) = &app.prompt else {
@@ -1961,7 +2049,7 @@ pub(crate) mod tests {
     fn invalid_rules_are_not_saved() {
         let mut app = app_with(&["work"]);
         app.tab = Tab::Groups;
-        app.groups.set_names(Ok(vec![("default".into(), true)]));
+        app.groups.set_names(Ok(vec![default_group()]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Char('a')));
         assert_eq!(app.handle_key(key(KeyCode::Char('s'))), Command::None);
@@ -1981,7 +2069,7 @@ pub(crate) mod tests {
             Ok(("ok".into(), vec!["INBOX".into(), "Work".into()])),
         );
         app.tab = Tab::Groups;
-        app.groups.set_names(Ok(vec![("default".into(), true)]));
+        app.groups.set_names(Ok(vec![default_group()]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Char('a'))); // правило
         app.handle_key(key(KeyCode::Char('a'))); // условие
@@ -2075,6 +2163,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn agents_tab_checks_groups_instead_of_typing() {
+        let mut app = app_with(&["work"]);
+        app.tab = Tab::Agents;
+        app.focus = Focus::Details;
+        let mut default = default_group();
+        default.referenced = true;
+        app.set_groups(Ok(vec![
+            default,
+            GroupTab {
+                name: "news".into(),
+                saved: true,
+                referenced: false,
+            },
+        ]));
+        app.set_agents(
+            "work",
+            Ok(vec![
+                agent_entry("claude", &["default"]),
+                agent_entry("unknown-zsh", &[]),
+            ]),
+        );
+
+        // Enter открывает галочки выбранного агента: отмечены его группы.
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Command::None);
+        let checklist = app.detail.as_ref().unwrap().agents.groups.as_ref().unwrap();
+        assert_eq!(checklist.agent, "claude");
+        assert_eq!(checklist.checked_names(), ["default"]);
+
+        // Отметить news и сохранить: связка — обе группы, несвязанный агент остаётся без
+        // связки, никаких запросов имени группы.
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char(' ')));
+        let Command::SaveAgents { profile, bindings } = app.handle_key(key(KeyCode::Char('s')))
+        else {
+            panic!("{}", app.status);
+        };
+        assert_eq!(profile, "work");
+        assert_eq!(
+            bindings,
+            [crate::agents::Binding {
+                agent: "claude".into(),
+                groups: vec!["default".into(), "news".into()],
+            }]
+        );
+
+        // Esc закрывает галочки и остаётся на вкладке, а не уходит к профилям.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.detail.as_ref().unwrap().agents.groups.is_some());
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Command::None);
+        assert!(app.detail.as_ref().unwrap().agents.groups.is_none());
+        assert_eq!(app.focus, Focus::Details);
+
+        // Групп нет: галочки не открываются, подсказка ведёт на вкладку Groups.
+        app.set_groups(Ok(vec![]));
+        assert_eq!(app.handle_key(key(KeyCode::Char(' '))), Command::None);
+        assert!(app.status.contains("no groups yet"), "{}", app.status);
+    }
+
+    #[test]
     fn delete_profile_needs_confirmation() {
         let mut app = app_with(&["home", "work"]);
         app.handle_key(key(KeyCode::Char('D')));
@@ -2091,7 +2238,7 @@ pub(crate) mod tests {
         let mut app = app_with(&["work"]);
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Command::Quit);
         app.tab = Tab::Groups;
-        app.groups.set_names(Ok(vec![("default".into(), true)]));
+        app.groups.set_names(Ok(vec![default_group()]));
         app.focus = Focus::Details;
         app.handle_key(key(KeyCode::Char('a')));
         app.handle_key(key(KeyCode::Esc));

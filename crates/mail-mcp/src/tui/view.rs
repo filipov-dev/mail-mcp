@@ -114,9 +114,17 @@ fn key_hints(app: &App) -> &'static str {
             "↑↓ · t tool · f sender · x clear · g refresh · r retention · p prune · c cache on/off \
              · e erase cache · ← back"
         }
+        (None, Focus::Details, Tab::Agents)
+            if app
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.agents.groups.is_some()) =>
+        {
+            "↑↓ group · Space check/uncheck · s save · Esc back to the agent list"
+        }
         (None, Focus::Details, Tab::Agents) => {
-            "↑↓ agent · Space grant/revoke · b group · f repair registration · x remove record · \
-             g refresh · ← back"
+            "↑↓ agent · Enter/Space groups · f repair registration · x remove record · g \
+             refresh · ← back"
         }
     }
 }
@@ -336,29 +344,40 @@ fn draw_groups(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
         Constraint::Length(check_height),
     ])
     .areas(area);
-    // Полоса групп: видно, какая группа открыта, — переключение `[` / `]`.
+    // Полоса групп: счётчик показывает, какая группа открыта и сколько их всего;
+    // переключение `[` / `]`. Список — манифест и все группы из связок.
     match &app.groups.names {
         Some(Ok(names)) if !names.is_empty() => {
-            let spans: Vec<Span<'_>> = names
-                .iter()
-                .enumerate()
-                .flat_map(|(index, (name, saved))| {
-                    let mut span = if index == app.groups.selected {
-                        Span::from(format!(" {name} ")).bold().reversed()
-                    } else {
-                        Span::from(format!(" {name} "))
-                    };
-                    if !saved {
-                        // Группа создана, но правила ещё не сохранены.
-                        span = span.style(Style::new().dim());
-                    }
-                    let separator = Span::from("·").dim();
-                    vec![span, separator]
-                })
-                .collect();
-            let mut line = Line::from(spans);
+            let head = Span::from(format!(
+                " Group {}/{}:",
+                app.groups.selected + 1,
+                names.len()
+            ))
+            .bold();
+            let mut spans = vec![head];
+            for (index, tab) in names.iter().enumerate() {
+                let mut span = if index == app.groups.selected {
+                    Span::from(format!(" {} ", tab.name)).bold().reversed()
+                } else {
+                    Span::from(format!(" {} ", tab.name))
+                };
+                if !tab.saved {
+                    // Группа создана (или только из связки), но правила ещё не сохранены.
+                    span = span.style(Style::new().dim());
+                }
+                spans.push(span);
+                if tab.referenced {
+                    // На группу есть связка агента: `+` — как допуск на вкладке Agents.
+                    spans.push(Span::from("+").green());
+                }
+                spans.push(Span::from("·").dim());
+            }
             // Последний разделитель убираем.
-            line.spans.pop();
+            spans.pop();
+            let mut line = Line::from(spans);
+            if names.iter().any(|tab| tab.referenced) {
+                line.spans.push(Span::from("  (+ bound to agents)").dim());
+            }
             frame.render_widget(Paragraph::new(line), groups_strip);
         }
         Some(Ok(_)) => frame.render_widget(
@@ -677,12 +696,18 @@ fn draw_journal(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
     }
 }
 
-/// Вкладка Agents: кто подключался и кому выданы права.
+/// Вкладка Agents: кто подключался и кому выданы права (галочками групп).
 fn draw_agents(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
     let view = &detail.agents;
-    let [head, list, regs, footer] = Layout::vertical([
+    // Галочки: заголовок-рамка плюс строка на группу; закрытые — заголовок и подсказка.
+    let checks_height = match &view.groups {
+        Some(checklist) => checklist.names.len() as u16 + 1,
+        None => 2,
+    };
+    let [head, list, checks, regs, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(4),
+        Constraint::Length(checks_height),
         Constraint::Min(6),
         Constraint::Length(3),
     ])
@@ -714,10 +739,10 @@ fn draw_agents(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
                 .iter()
                 .map(|entry| {
                     let mut line = ListItem::new(agents::entry_line(entry));
-                    if entry.group.is_some() {
-                        line = line.green();
-                    } else {
+                    if entry.groups.is_empty() {
                         line = line.dim();
+                    } else {
+                        line = line.green();
                     }
                     line
                 })
@@ -730,6 +755,42 @@ fn draw_agents(frame: &mut Frame<'_>, app: &App, detail: &Detail, area: Rect) {
             );
         }
     }
+    // Галочки групп выбранного агента: Enter или Space открывают, Space отмечает.
+    let checks_title = match &view.groups {
+        Some(checklist) => {
+            let unsaved = detail
+                .agents
+                .selected_entry()
+                .map(|entry| entry.groups != checklist.checked_names())
+                .unwrap_or(false);
+            let state = if unsaved {
+                " · unsaved (s save, Esc discard)"
+            } else {
+                ""
+            };
+            format!(" Groups of `{}`{state} ", checklist.agent)
+        }
+        None => " Groups of the selected agent ".to_owned(),
+    };
+    let mut checks_lines: Vec<Line<'_>> = Vec::new();
+    match &view.groups {
+        Some(checklist) => {
+            for index in 0..checklist.names.len() {
+                let selected = index == checklist.cursor;
+                checks_lines.push(
+                    Line::from(agents::check_line(checklist, index))
+                        .style(row_style(app, selected)),
+                );
+            }
+        }
+        None => checks_lines
+            .push(Line::from(" Enter or Space: check the groups this agent may use").dim()),
+    }
+    frame.render_widget(
+        Paragraph::new(checks_lines)
+            .block(Block::default().borders(Borders::TOP).title(checks_title)),
+        checks,
+    );
     // Регистрации этого профиля (и сироты): чем клиент запускает сервер, что чинит f.
     let mut regs_lines = vec![Line::from(
         Span::from(" Registrations of this profile ").bold(),
@@ -1157,6 +1218,59 @@ mod tests {
         ] {
             assert!(screen.contains(text), "{text}: {screen}");
         }
+    }
+
+    /// Полоса групп показывает счётчик и все группы — включая группы из связок, которых
+    /// нет в манифесте (`default` прежних версий); у агента видны галочки групп.
+    #[test]
+    fn renders_group_strip_and_agent_checkboxes() {
+        let mut app = app();
+        app.focus = Focus::Details;
+        app.set_groups(Ok(vec![
+            crate::tui::app::GroupTab {
+                name: "Stripe".into(),
+                saved: true,
+                referenced: false,
+            },
+            crate::tui::app::GroupTab {
+                name: "default".into(),
+                saved: false,
+                referenced: true,
+            },
+        ]));
+        app.tab = Tab::Groups;
+        let screen = render(&app);
+        assert!(screen.contains("Group 1/2:"), "{screen}");
+        assert!(screen.contains("Stripe"), "{screen}");
+        // `default` из связки виден, даже если записи в манифесте нет.
+        assert!(screen.contains("default"), "{screen}");
+        assert!(screen.contains("+ bound to agents"), "{screen}");
+
+        // Вкладка Agents: галочки групп выбранного агента.
+        let entry = crate::agents::AgentEntry {
+            key: "claude".into(),
+            record: crate::agents::AgentRecord {
+                exe: None,
+                chain: Vec::new(),
+                known: true,
+                first_seen: 1,
+                last_seen: 1,
+            },
+            groups: vec!["default".into()],
+        };
+        app.set_agents("work", Ok(vec![entry]));
+        app.tab = Tab::Agents;
+        let screen = render(&app);
+        assert!(screen.contains("Groups of the selected agent"), "{screen}");
+        assert!(
+            screen.contains("Enter or Space: check the groups"),
+            "{screen}"
+        );
+        press(&mut app, KeyCode::Enter);
+        let screen = render(&app);
+        assert!(screen.contains("Groups of `claude`"), "{screen}");
+        assert!(screen.contains("[x] default"), "{screen}");
+        assert!(screen.contains("[ ] Stripe"), "{screen}");
     }
 
     /// Вопрос «y/n» виден, даже если строки длиннее экрана.

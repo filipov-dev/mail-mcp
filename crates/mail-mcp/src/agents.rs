@@ -153,20 +153,52 @@ impl AgentRegistry {
     }
 }
 
-/// Связка агента с профилем: какая группа правил действует для этого агента.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Связка агента с профилем: какие группы правил действуют для этого агента. Правила всех
+/// групп объединяются (или): письмо видно, если оно подходит под правило любой из групп
+/// или под ручную отметку профиля.
+///
+/// Пишется как `{"agent":…,"groups":[…]}`; читаются и прежние форматы — `{agent, group}`
+/// (0.5.1, одна группа) и массив имён агентов (0.4, группа default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Binding {
     /// Ключ агента (как в `agents.toml`): `claude`, `unknown-zsh`.
     pub agent: String,
-    /// Имя группы правил ([`crate::groups`]).
-    pub group: String,
+    /// Имена групп правил ([`crate::groups`]); отсортированы и без повторов.
+    pub groups: Vec<String>,
 }
 
-/// Связки агентов профиля. Минимальное значение — никого; новый агент или смена группы
+/// Связка из хранилища в любом из прежних форматов.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BindingRaw {
+    /// 0.6: агент и группы.
+    Multi { agent: String, groups: Vec<String> },
+    /// 0.5.1: агент и одна группа.
+    Single { agent: String, group: String },
+}
+
+/// Приводит связку к текущему виду: группы сортируются, повторы убираются.
+fn normalized(agent: String, mut groups: Vec<String>) -> Binding {
+    groups.sort();
+    groups.dedup();
+    Binding { agent, groups }
+}
+
+/// Связки агентов профиля. Минимальное значение — никого; новый агент или новая группа у
 /// существующего — расширение.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct ApprovedBindings(pub Vec<Binding>);
+
+/// Читает связки в любом из прежних форматов (см. [`Binding`]): значение — массив
+/// (текущий и 0.4), а не строка-обёртка.
+impl<'de> Deserialize<'de> for ApprovedBindings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let raw = serde_json::to_string(&value).map_err(serde::de::Error::custom)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl ApprovedBindings {
     fn parse(raw: &str) -> anyhow::Result<Self> {
@@ -181,16 +213,25 @@ impl ApprovedBindings {
                         .into_iter()
                         .map(|agent| Binding {
                             agent,
-                            group: crate::groups::DEFAULT_GROUP.to_owned(),
+                            groups: vec![crate::groups::DEFAULT_GROUP.to_owned()],
                         })
                         .collect(),
                 ))
             }
-            // Формат 0.5: массив связок объектами.
+            // Форматы 0.5 и новее: массив связок объектами.
             serde_json::Value::Array(bindings) => {
-                serde_json::from_value(serde_json::Value::Array(bindings))
-                    .map(Self)
-                    .context("invalid bindings")
+                let bindings: Vec<BindingRaw> =
+                    serde_json::from_value(serde_json::Value::Array(bindings))
+                        .context("invalid bindings")?;
+                Ok(Self(
+                    bindings
+                        .into_iter()
+                        .map(|raw| match raw {
+                            BindingRaw::Multi { agent, groups } => normalized(agent, groups),
+                            BindingRaw::Single { agent, group } => normalized(agent, vec![group]),
+                        })
+                        .collect(),
+                ))
             }
             other => bail!("expected an array, got {other}"),
         }
@@ -212,8 +253,11 @@ impl Approvable for ApprovedBindings {
             .any(|binding| match previous.binding(&binding.agent) {
                 // Новый агент — расширение.
                 None => true,
-                // Смена группы существующего тоже: группа может быть шире прежней.
-                Some(old) => old.group != binding.group,
+                // Новая группа у существующего тоже: группа может быть шире прежних.
+                Some(old) => binding
+                    .groups
+                    .iter()
+                    .any(|group| !old.groups.contains(group)),
             })
     }
 
@@ -236,9 +280,21 @@ impl Approvable for ApprovedBindings {
 }
 
 fn binding_summary(binding: &Binding) -> String {
+    let groups = match binding.groups.len() {
+        0 => "no group".to_owned(),
+        1 => format!("the group `{}`", binding.groups[0]),
+        _ => {
+            let list: Vec<String> = binding
+                .groups
+                .iter()
+                .map(|group| format!("`{group}`"))
+                .collect();
+            format!("the groups {}", list.join(" and "))
+        }
+    };
     format!(
-        "the agent {} to read this mailbox by the group `{}`",
-        binding.agent, binding.group
+        "the agent {} to read this mailbox by {}",
+        binding.agent, groups
     )
 }
 
@@ -260,22 +316,23 @@ pub fn load_bindings_with(store: &dyn PolicyStore, profile: &str) -> anyhow::Res
     }
 }
 
-/// Группа агента `key` на профиле; `None` — связки нет, доступа нет.
-pub fn bound_group(profile: &str, key: &str) -> anyhow::Result<Option<String>> {
+/// Группы агента `key` на профиле; пустой список — связки нет, доступа нет.
+pub fn bound_groups(profile: &str, key: &str) -> anyhow::Result<Vec<String>> {
     let store = platform_policy_store(BIN, AGENTS_KIND).map_err(|err| anyhow!(err))?;
-    bound_group_with(&store, profile, key)
+    bound_groups_with(&store, profile, key)
 }
 
-/// [`bound_group`] из явного хранилища.
-pub fn bound_group_with(
+/// [`bound_groups`] из явного хранилища.
+pub fn bound_groups_with(
     store: &dyn PolicyStore,
     profile: &str,
     key: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Vec<String>> {
     Ok(load_bindings_with(store, profile)?
         .into_iter()
         .find(|binding| binding.agent == key)
-        .map(|binding| binding.group))
+        .map(|binding| binding.groups)
+        .unwrap_or_default())
 }
 
 /// Сохраняет связки; расширение — после подтверждения владельца, отзыв — без запроса.
@@ -295,13 +352,29 @@ pub fn save_bindings_with(
     profile: &str,
     bindings: Vec<Binding>,
 ) -> anyhow::Result<crate::approved::Saved> {
-    let mut bindings = bindings;
-    bindings.sort_by(|a, b| (&a.agent, &a.group).cmp(&(&b.agent, &b.group)));
-    bindings.dedup();
     for binding in &bindings {
         validate_agent_key(&binding.agent)?;
-        crate::groups::validate_group_name(&binding.group)?;
+        for group in &binding.groups {
+            crate::groups::validate_group_name(group)?;
+        }
     }
+    // Связки одного агента сливаются: у агента один набор групп, а не две связки.
+    let mut merged: Vec<Binding> = Vec::new();
+    for binding in bindings {
+        match merged
+            .iter_mut()
+            .find(|existing| existing.agent == binding.agent)
+        {
+            Some(existing) => existing.groups.extend(binding.groups),
+            None => merged.push(binding),
+        }
+    }
+    let mut bindings = merged;
+    for binding in &mut bindings {
+        let groups = std::mem::take(&mut binding.groups);
+        *binding = normalized(binding.agent.clone(), groups);
+    }
+    bindings.sort_by(|a, b| a.agent.cmp(&b.agent));
     let target = format!("{BIN} profile \"{profile}\"");
     match kit_save(
         store,
@@ -332,7 +405,9 @@ pub fn rewrite_bindings_raw(
 ) -> anyhow::Result<()> {
     for binding in bindings {
         validate_agent_key(&binding.agent)?;
-        crate::groups::validate_group_name(&binding.group)?;
+        for group in &binding.groups {
+            crate::groups::validate_group_name(group)?;
+        }
     }
     let value = ApprovedBindings(bindings.to_vec());
     let raw = serde_json::to_string(&value).context("failed to serialize bindings")?;
@@ -367,8 +442,8 @@ pub fn forget_store() -> anyhow::Result<KeyringPolicyStore> {
 pub struct AgentEntry {
     pub key: String,
     pub record: AgentRecord,
-    /// Группа правил агента на этом профиле; `None` — доступа нет.
-    pub group: Option<String>,
+    /// Группы правил агента на этом профиле; пусто — доступа нет.
+    pub groups: Vec<String>,
 }
 
 /// Список агентов профиля для TUI: записи `agents.toml` плюс связанные без записи.
@@ -393,10 +468,11 @@ pub fn entries(
     Ok(agents
         .into_iter()
         .map(|(key, record)| AgentEntry {
-            group: bindings
+            groups: bindings
                 .iter()
                 .find(|binding| binding.agent == key)
-                .map(|binding| binding.group.clone()),
+                .map(|binding| binding.groups.clone())
+                .unwrap_or_default(),
             key,
             record,
         })
@@ -477,10 +553,10 @@ mod tests {
         assert_eq!(agents["claude"].last_seen, 2);
     }
 
-    fn binding(agent: &str, group: &str) -> Binding {
+    fn binding(agent: &str, groups: &[&str]) -> Binding {
         Binding {
             agent: agent.into(),
-            group: group.into(),
+            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
         }
     }
 
@@ -498,7 +574,7 @@ mod tests {
                 &store,
                 Some(&allow),
                 "work",
-                vec![binding("claude", "default")]
+                vec![binding("claude", &["default"])]
             )
             .unwrap(),
             crate::approved::Saved::AfterPrompt
@@ -510,7 +586,7 @@ mod tests {
         );
         assert_eq!(
             load_bindings_with(&store, "work").unwrap(),
-            [binding("claude", "default")]
+            [binding("claude", &["default"])]
         );
 
         // Те же связки — без запроса; новый агент — с запросом; отказ сохраняет прежних.
@@ -520,7 +596,7 @@ mod tests {
                 &store,
                 Some(&deny),
                 "work",
-                vec![binding("claude", "default")]
+                vec![binding("claude", &["default"])]
             )
             .unwrap(),
             crate::approved::Saved::WithoutPrompt
@@ -530,13 +606,13 @@ mod tests {
                 &store,
                 Some(&deny),
                 "work",
-                vec![binding("codex", "default")]
+                vec![binding("codex", &["default"])]
             )
             .is_err()
         );
         assert_eq!(
             load_bindings_with(&store, "work").unwrap(),
-            [binding("claude", "default")]
+            [binding("claude", &["default"])]
         );
 
         // Отзыв — сужение, без запроса.
@@ -553,25 +629,38 @@ mod tests {
     }
 
     #[test]
-    fn a_group_change_is_a_widening() {
+    fn a_new_group_is_a_widening_and_removal_is_not() {
         let store = MemoryPolicyStore::default();
-        save_bindings_with(&store, None, "work", vec![binding("claude", "strict")]).unwrap();
+        save_bindings_with(&store, None, "work", vec![binding("claude", &["strict"])]).unwrap();
 
-        // Смена группы может расширить доступ: запрос владельцу.
+        // Новая группа может расширить доступ: запрос владельцу.
         let allow = FakePresence::new(true);
         assert_eq!(
             save_bindings_with(
                 &store,
                 Some(&allow),
                 "work",
-                vec![binding("claude", "wide")]
+                vec![binding("claude", &["strict", "wide"])]
             )
             .unwrap(),
             crate::approved::Saved::AfterPrompt
         );
         assert_eq!(
             load_bindings_with(&store, "work").unwrap(),
-            [binding("claude", "wide")]
+            [binding("claude", &["strict", "wide"])]
+        );
+
+        // Сужение набора групп — без запроса.
+        let deny = FakePresence::new(false);
+        assert_eq!(
+            save_bindings_with(
+                &store,
+                Some(&deny),
+                "work",
+                vec![binding("claude", &["strict"])]
+            )
+            .unwrap(),
+            crate::approved::Saved::WithoutPrompt
         );
     }
 
@@ -583,44 +672,52 @@ mod tests {
             None,
             "work",
             vec![
-                binding("codex", "default"),
-                binding("claude", "default"),
-                binding("codex", "default"),
+                binding("codex", &["default"]),
+                binding("claude", &["default"]),
+                binding("codex", &["default", "news"]),
             ],
         )
         .unwrap();
         assert_eq!(
             load_bindings_with(&store, "work").unwrap(),
-            [binding("claude", "default"), binding("codex", "default")]
+            [
+                binding("claude", &["default"]),
+                // Группы связки отсортированы, повторы убраны.
+                binding("codex", &["default", "news"]),
+            ]
         );
-        assert!(save_bindings_with(&store, None, "work", vec![binding("a b", "default")]).is_err());
-        assert!(save_bindings_with(&store, None, "work", vec![binding("claude", "a b")]).is_err());
+        assert!(
+            save_bindings_with(&store, None, "work", vec![binding("a b", &["default"])]).is_err()
+        );
+        assert!(
+            save_bindings_with(&store, None, "work", vec![binding("claude", &["a b"])]).is_err()
+        );
     }
 
     #[test]
-    fn bound_group_finds_the_agent() {
+    fn bound_groups_find_the_agent() {
         let store = MemoryPolicyStore::default();
         save_bindings_with(
             &store,
             None,
             "work",
-            vec![binding("claude", "news"), binding("codex", "all")],
+            vec![
+                binding("claude", &["news", "all"]),
+                binding("codex", &["all"]),
+            ],
         )
         .unwrap();
         assert_eq!(
-            bound_group_with(&store, "work", "claude")
-                .unwrap()
-                .as_deref(),
-            Some("news")
+            bound_groups_with(&store, "work", "claude").unwrap(),
+            ["all", "news"]
         );
-        assert_eq!(
-            bound_group_with(&store, "work", "codex")
+        assert_eq!(bound_groups_with(&store, "work", "codex").unwrap(), ["all"]);
+        assert!(bound_groups_with(&store, "work", "zed").unwrap().is_empty());
+        assert!(
+            bound_groups_with(&store, "empty", "claude")
                 .unwrap()
-                .as_deref(),
-            Some("all")
+                .is_empty()
         );
-        assert_eq!(bound_group_with(&store, "work", "zed").unwrap(), None);
-        assert_eq!(bound_group_with(&store, "empty", "claude").unwrap(), None);
     }
 
     #[test]
@@ -633,23 +730,32 @@ mod tests {
             .insert("work".into(), r#"["claude","codex"]"#.into());
         assert_eq!(
             load_bindings_with(&store, "work").unwrap(),
-            [binding("claude", "default"), binding("codex", "default")]
+            [
+                binding("claude", &["default"]),
+                binding("codex", &["default"])
+            ]
         );
-        // Формат 0.5: массив связок объектами.
+        // Формат 0.5.1: связка с одной группой.
         store
             .items
             .borrow_mut()
             .insert("work".into(), r#"[{"agent":"zed","group":"news"}]"#.into());
         assert_eq!(
             load_bindings_with(&store, "work").unwrap(),
-            [binding("zed", "news")]
+            [binding("zed", &["news"])]
         );
-        // Новая запись пишется в новом формате: массив связок.
-        save_bindings_with(&store, None, "work", vec![binding("claude", "news")]).unwrap();
+        // Новая запись пишется как агент и группы.
+        save_bindings_with(
+            &store,
+            None,
+            "work",
+            vec![binding("claude", &["news", "all"])],
+        )
+        .unwrap();
         let raw = store.items.borrow().get("work").cloned().unwrap();
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(value[0]["agent"], "claude");
-        assert_eq!(value[0]["group"], "news");
+        assert_eq!(value[0]["groups"], serde_json::json!(["all", "news"]));
     }
 
     #[test]
@@ -663,14 +769,20 @@ mod tests {
         rewrite_bindings_raw(
             &store,
             "work",
-            &[binding("claude", "default"), binding("codex", "default")],
+            &[
+                binding("claude", &["default"]),
+                binding("codex", &["default"]),
+            ],
         )
         .unwrap();
         assert_eq!(
             load_bindings_with(&store, "work").unwrap(),
-            [binding("claude", "default"), binding("codex", "default")]
+            [
+                binding("claude", &["default"]),
+                binding("codex", &["default"])
+            ]
         );
-        assert!(rewrite_bindings_raw(&store, "work", &[binding("a b", "default")]).is_err());
+        assert!(rewrite_bindings_raw(&store, "work", &[binding("a b", &["default"])]).is_err());
     }
 
     #[test]
@@ -696,21 +808,28 @@ mod tests {
             &store,
             None,
             "work",
-            vec![binding("codex", "news"), binding("claude", "default")],
+            vec![
+                binding("codex", &["news"]),
+                binding("claude", &["default", "work"]),
+            ],
         )
         .unwrap();
 
         let entries = entries(&registry, &store, "work").unwrap();
-        let bound: Vec<(&str, &str)> = entries
+        let bound: Vec<(&str, Vec<&str>)> = entries
             .iter()
-            .filter_map(|entry| {
-                entry
-                    .group
-                    .as_deref()
-                    .map(|group| (entry.key.as_str(), group))
+            .filter(|entry| !entry.groups.is_empty())
+            .map(|entry| {
+                (
+                    entry.key.as_str(),
+                    entry.groups.iter().map(String::as_str).collect(),
+                )
             })
             .collect();
-        assert_eq!(bound, [("claude", "default"), ("codex", "news")]);
+        assert_eq!(
+            bound,
+            [("claude", vec!["default", "work"]), ("codex", vec!["news"])]
+        );
         // Связанный без записи появился в списке; запись `unknown-bun` — тоже.
         let codex = entries.iter().find(|entry| entry.key == "codex").unwrap();
         assert_eq!(codex.record.first_seen, 0);
@@ -719,26 +838,29 @@ mod tests {
             .iter()
             .find(|entry| entry.key == "unknown-bun")
             .unwrap();
-        assert_eq!(unknown.group, None);
+        assert!(unknown.groups.is_empty());
     }
 
     #[test]
     fn widening_summary_lists_the_bindings() {
-        let one = ApprovedBindings(vec![binding("claude", "news")]);
+        let one = ApprovedBindings(vec![binding("claude", &["news"])]);
         assert_eq!(
             one.summary(),
             "the agent claude to read this mailbox by the group `news`"
         );
-        let two = ApprovedBindings(vec![binding("claude", "news"), binding("codex", "all")]);
+        let two = ApprovedBindings(vec![
+            binding("claude", &["news"]),
+            binding("codex", &["all", "work"]),
+        ]);
         assert_eq!(
             two.summary(),
             "the agent claude to read this mailbox by the group `news` and the agent codex to \
-             read this mailbox by the group `all`"
+             read this mailbox by the groups `all` and `work`"
         );
         let many = ApprovedBindings(vec![
-            binding("a", "g"),
-            binding("b", "g"),
-            binding("c", "g"),
+            binding("a", &["g"]),
+            binding("b", &["g"]),
+            binding("c", &["g"]),
         ]);
         assert!(many.summary().contains("and 2 more"), "{}", many.summary());
         assert_eq!(
