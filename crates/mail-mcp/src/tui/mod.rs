@@ -267,6 +267,13 @@ async fn execute<B: Backend>(backend: &B, app: &mut App, command: Command) {
             app.set_groups(backend.groups());
             app.set_agents(&profile, backend.agents(&profile));
         }
+        Command::RenameProfile { old, new } => match backend.rename_profile(&old, &new) {
+            Ok(note) => {
+                app.profile_renamed(&old, &new);
+                app.set_status(format!("profile `{old}` renamed to `{new}`{note}"));
+            }
+            Err(err) => app.set_status(format!("not renamed: {err}")),
+        },
         Command::ForgetAgent { profile, key } => match backend.forget_agent(&key) {
             Ok(true) => {
                 app.set_agents(&profile, backend.agents(&profile));
@@ -587,6 +594,10 @@ mod tests {
             self.call(format!("delete {profile}"));
             self.names.borrow_mut().retain(|n| n != profile);
             Ok(())
+        }
+        fn rename_profile(&self, old: &str, new: &str) -> Result<String, String> {
+            self.call(format!("rename {old} {new}"));
+            Ok("; 1 registration(s) updated".into())
         }
         fn save_group_policy(
             &self,

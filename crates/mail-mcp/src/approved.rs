@@ -497,6 +497,67 @@ pub fn rewrite_marks_raw(
         .with_context(|| format!("failed to save the marks of profile `{profile}`"))
 }
 
+/// Копирует все одобренные значения профиля `old` в `new` и удаляет старые записи.
+/// Одобрение владельца не запрашивается: состав уже одобрен под старым именем, меняется
+/// только ключ записи. При сбое часть записей может остаться под старым именем — повтор
+/// безопасен (копирование поверх себя).
+pub fn copy_approvals(old: &str, new: &str) -> anyhow::Result<()> {
+    let policy = platform_policy_store(BIN, POLICY_KIND)?;
+    let account = platform_policy_store(BIN, ACCOUNT_KIND)?;
+    let cache = platform_policy_store(BIN, CACHE_KIND)?;
+    let agents = crate::agents::forget_store()?;
+    let marks = marks_store()?;
+    copy_approvals_with(
+        approval::platform_store(BIN).as_deref(),
+        [&policy, &account, &cache, &agents, &marks],
+        old,
+        new,
+    )
+}
+
+/// [`copy_approvals`] с явными хранилищами (для тестов): прав (`mail-mcp.access`),
+/// затем политика, настройки ящика, кэш, связки агентов и отметки.
+pub fn copy_approvals_with(
+    access: Option<&dyn approval::ApprovalStore>,
+    stores: [&dyn PolicyStore; 5],
+    old: &str,
+    new: &str,
+) -> anyhow::Result<()> {
+    for store in stores {
+        copy_value(store, old, new)?;
+    }
+    if let Some(store) = access
+        && let Some(grants) = store
+            .load(old)
+            .map_err(|err| anyhow!("cannot read the approved directories of `{old}`: {err}"))?
+    {
+        store
+            .save(new, &grants)
+            .map_err(|err| anyhow!("cannot save the approved directories of `{new}`: {err}"))?;
+        store
+            .remove(old)
+            .map_err(|err| anyhow!("cannot remove the approved directories of `{old}`: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Значение ключа `old` в хранилище переносится на ключ `new`.
+fn copy_value(store: &dyn PolicyStore, old: &str, new: &str) -> anyhow::Result<()> {
+    let Some(raw) = store.load(old).map_err(|err| {
+        anyhow!("cannot read the approved value of `{old}` from the system keychain: {err}")
+    })?
+    else {
+        return Ok(());
+    };
+    store.save(new, &raw).with_context(|| {
+        format!("failed to save the approved value of `{new}` in the system keychain")
+    })?;
+    store.remove(old).with_context(|| {
+        format!("failed to remove the approved value of `{old}` from the system keychain")
+    })?;
+    Ok(())
+}
+
 /// Удаляет профиль вместе со всеми одобрениями: на macOS — прав (`mail-mcp.access`, каталоги
 /// `allow_path`), везде — политики, настроек ящика, кэша и прав агентов. Одобрения
 /// удаляются первыми, даже если их нет: иначе новый профиль с тем же именем получил бы их
@@ -541,6 +602,56 @@ mod tests {
     use mcp_kit::approval::testing::{FakePresence, MemoryPolicyStore, MemoryStore};
 
     use super::*;
+
+    #[test]
+    fn copy_approvals_moves_every_value() {
+        let policy = MemoryPolicyStore::default();
+        let account = MemoryPolicyStore::default();
+        let cache = MemoryPolicyStore::default();
+        let agents = MemoryPolicyStore::default();
+        let marks = MemoryPolicyStore::default();
+        for store in [&policy, &account, &cache, &agents, &marks] {
+            store.save("old", r#"{"x":1}"#).unwrap();
+        }
+        let approvals = MemoryStore::default();
+        approvals.items.borrow_mut().insert(
+            "old".into(),
+            mcp_kit::ProfileAccess::new(mcp_kit::AccessLevel::Read, Vec::new()),
+        );
+
+        copy_approvals_with(
+            Some(&approvals),
+            [&policy, &account, &cache, &agents, &marks],
+            "old",
+            "new",
+        )
+        .unwrap();
+        for (name, store) in [
+            ("policy", &policy),
+            ("account", &account),
+            ("cache", &cache),
+            ("agents", &agents),
+            ("marks", &marks),
+        ] {
+            assert_eq!(
+                store.load("new").unwrap().as_deref(),
+                Some(r#"{"x":1}"#),
+                "{name}"
+            );
+            assert_eq!(store.load("old").unwrap(), None, "{name}");
+        }
+        assert!(approvals.items.borrow().contains_key("new"));
+        assert!(!approvals.items.borrow().contains_key("old"));
+        // Повтор безопасен: записей под старым именем нет.
+        copy_approvals_with(
+            Some(&approvals),
+            [&policy, &account, &cache, &agents, &marks],
+            "old",
+            "new",
+        )
+        .unwrap();
+        assert_eq!(policy.load("new").unwrap().as_deref(), Some(r#"{"x":1}"#));
+    }
 
     fn rule(id: &str, sender: &str) -> Rule {
         Rule {

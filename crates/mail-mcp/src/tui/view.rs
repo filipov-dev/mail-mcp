@@ -91,7 +91,7 @@ fn key_hints(app: &App) -> &'static str {
             "a add · r replace · ↑↓ scroll · Enter apply to the draft · Esc cancel"
         }
         (None, Focus::Profiles, _) => {
-            "↑↓ profile · → open · n new · D delete · Tab/1-5 tab · F5 reload · q quit"
+            "↑↓ profile · → open · n new · R rename · D delete · Tab/1-5 tab · F5 reload · q quit"
         }
         (None, Focus::Details, Tab::Mailbox) => {
             "↑↓ row · Enter change/run · s save mailbox · c check · d remove directory · ← profiles"

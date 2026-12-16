@@ -144,7 +144,13 @@ fn resolve_access(profile: &str) -> Access {
             agent.key
         );
         eprintln!("{BIN}: {warning}");
-        Access::Gate(GateServer::new(BIN, profile, agent))
+        Access::Gate(GateServer::new(
+            BIN,
+            mail_mcp_core::server::SERVER_NAME,
+            env!("CARGO_PKG_VERSION"),
+            profile,
+            agent,
+        ))
     } else {
         Access::Allowed(bound)
     }
@@ -162,9 +168,7 @@ fn record_agent(agent: &crate::agent::Identity) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|span| span.as_secs())
         .unwrap_or(0);
-    match crate::agents::AgentRegistry::open_default()
-        .and_then(|registry| registry.record(agent, now))
-    {
+    match crate::agents::open_default().and_then(|registry| registry.record(agent, now)) {
         Ok(true) => tracing::info!(agent = %agent.key, "new agent recorded in agents.toml"),
         Ok(false) => {}
         Err(err) => tracing::warn!("failed to record the agent: {err:#}"),

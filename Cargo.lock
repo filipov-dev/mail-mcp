@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "mail-api"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "mail-mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "mail-mcp-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2172,9 +2172,10 @@ dependencies = [
 
 [[package]]
 name = "mcp-kit"
-version = "0.3.2"
-source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.3.2#ebb29cffb17b106fd9dd3db468f9314d7d9b511f"
+version = "0.4.0"
+source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.4.0#6d99e40964c33f81d565f282eb926e842c7944e0"
 dependencies = [
+ "anyhow",
  "clap",
  "dirs",
  "keyring",
@@ -2186,6 +2187,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml",

@@ -163,6 +163,10 @@ pub enum InputPurpose {
     ImportRules,
     /// Имя новой группы правил.
     NewGroup,
+    /// Новое имя профиля (`old` переименовывается).
+    RenameProfile {
+        old: String,
+    },
 }
 
 /// Действие после подтверждения.
@@ -276,6 +280,12 @@ pub enum Command {
         profile: String,
         key: String,
     },
+    /// Переименовать профиль: одобренные значения, секреты, журнал, кэш и регистрации
+    /// переносятся на новое имя.
+    RenameProfile {
+        old: String,
+        new: String,
+    },
     SaveRetention {
         profile: String,
         days: u32,
@@ -355,6 +365,7 @@ pub fn busy_message(command: &Command) -> String {
             "saving agent access… (new agents ask for Touch ID or your password)".into()
         }
         Command::ForgetAgent { .. } => "removing the agent…".into(),
+        Command::RenameProfile { .. } => "renaming the profile…".into(),
         Command::SaveHeaderCache { .. } => "saving…".into(),
         Command::EraseHeaderCache(_) => "erasing the header cache…".into(),
         Command::SaveRetention { .. } | Command::SaveLogLevel { .. } => "saving…".into(),
@@ -694,6 +705,21 @@ impl App {
         }
     }
 
+    /// Профиль переименован: список и загруженный профиль переходят на новое имя.
+    pub fn profile_renamed(&mut self, old: &str, new: &str) {
+        let new = new.to_owned();
+        for item in &mut self.profiles {
+            if item.name == old {
+                item.name = new.clone();
+            }
+        }
+        if let Some(detail) = &mut self.detail
+            && detail.name == old
+        {
+            detail.name = new;
+        }
+    }
+
     /// Профиль удалён.
     pub fn profile_deleted(&mut self, name: &str) -> Option<String> {
         self.profiles.retain(|p| p.name != name);
@@ -778,6 +804,20 @@ impl App {
             KeyCode::Char('n') => {
                 self.input(
                     InputPurpose::NewProfile,
+                    TextInput::new("new profile name", ""),
+                );
+                Command::None
+            }
+            KeyCode::Char('R') => {
+                let Some(name) = self.current_name().map(str::to_owned) else {
+                    return Command::None;
+                };
+                if self.is_dirty() {
+                    self.set_status("save or discard the changes of the current profile first");
+                    return Command::None;
+                }
+                self.input(
+                    InputPurpose::RenameProfile { old: name },
                     TextInput::new("new profile name", ""),
                 );
                 Command::None
@@ -1637,6 +1677,26 @@ impl App {
     fn submit(&mut self, purpose: InputPurpose, mut input: TextInput) -> Command {
         match purpose {
             InputPurpose::NewProfile => return self.new_profile(input.value().trim()),
+            InputPurpose::RenameProfile { old } => {
+                let new = input.value().trim().to_owned();
+                if let Err(err) = validate_profile_name(&new) {
+                    self.set_status(err.to_string());
+                    return Command::None;
+                }
+                if new == old {
+                    self.set_status("the name did not change: not renamed");
+                    return Command::None;
+                }
+                if self
+                    .profiles
+                    .iter()
+                    .any(|item| item.name == new && item.saved)
+                {
+                    self.set_status(format!("profile `{new}` already exists"));
+                    return Command::None;
+                }
+                return Command::RenameProfile { old, new };
+            }
             InputPurpose::NewGroup => {
                 let name = input.value().trim().to_owned();
                 if let Err(err) = crate::groups::validate_group_name(&name) {
@@ -1706,6 +1766,7 @@ impl App {
             }
             InputPurpose::NewGroup
             | InputPurpose::NewProfile
+            | InputPurpose::RenameProfile { .. }
             | InputPurpose::Secret(_)
             | InputPurpose::Retention
             | InputPurpose::LogLevel
@@ -2160,6 +2221,49 @@ pub(crate) mod tests {
                 enabled: true
             }
         );
+    }
+
+    #[test]
+    fn r_renames_the_profile_and_the_backend_is_called() {
+        let mut app = app_with(&["work"]);
+        app.handle_key(key(KeyCode::Char('R')));
+        assert!(matches!(
+            app.prompt,
+            Some(Prompt::Input {
+                purpose: InputPurpose::RenameProfile { ref old },
+                ..
+            }) if old == "work"
+        ));
+        // Существующее имя — отказ; то же имя — отказ; валидное — команда.
+        assert_eq!(type_text(&mut app, "work"), Command::None);
+        assert!(app.status.contains("did not change"), "{}", app.status);
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(type_text(&mut app, "invalid name"), Command::None);
+        assert!(
+            app.status.contains("invalid profile name"),
+            "{}",
+            app.status
+        );
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(
+            type_text(&mut app, "home"),
+            Command::RenameProfile {
+                old: "work".into(),
+                new: "home".into()
+            }
+        );
+        // Состояние обновляется после выполнения команды.
+        app.profile_renamed("work", "home");
+        assert_eq!(app.current_name(), Some("home"));
+        // Грязный профиль переименовать нельзя (R работает в списке профилей).
+        app.focus = Focus::Details;
+        app.tab = Tab::Groups;
+        app.groups.set_names(Ok(vec![default_group()]));
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(app.is_dirty());
+        app.focus = Focus::Profiles;
+        app.handle_key(key(KeyCode::Char('R')));
+        assert!(app.status.contains("save or discard"), "{}", app.status);
     }
 
     #[test]

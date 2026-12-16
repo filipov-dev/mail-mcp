@@ -97,6 +97,10 @@ pub trait Backend {
     fn remove_credentials(&self, profile: &str) -> Result<(), String>;
     /// Удаляет профиль: сначала одобрения, затем секреты, кэш и запись `profiles.toml`.
     fn delete_profile(&self, profile: &str) -> Result<(), String>;
+    /// Переименовывает профиль: одобренные значения, секреты, журнал, кэш заголовков и
+    /// запись `profiles.toml` переносятся на новое имя; регистрации в MCP-клиентах
+    /// обновляются на новый профиль. Сообщение — для строки состояния.
+    fn rename_profile(&self, old: &str, new: &str) -> Result<String, String>;
     /// Сохраняет правила группы: режим и правила — в группу, отметки — на профиль
     /// ([`crate::approved`]); каждое расширение — после одобрения владельца.
     fn save_group_policy(
@@ -342,6 +346,90 @@ impl Backend for SystemBackend {
             .map_err(chain)
     }
 
+    fn rename_profile(&self, old: &str, new: &str) -> Result<String, String> {
+        if old == new {
+            return Err("the name did not change".into());
+        }
+        mail_api::credentials::validate_profile_name(new)
+            .map_err(|err| chain(anyhow::anyhow!(err)))?;
+        let data = match self.repo.get(old).map_err(chain)? {
+            Some(data) => data,
+            None => return Err(format!("profile `{old}` is not in profiles.toml")),
+        };
+        if self.repo.get(new).map_err(chain)?.is_some() {
+            return Err(format!("profile `{new}` already exists"));
+        }
+        if self.repo.get(old).map_err(chain)?.is_none() {
+            unreachable!()
+        }
+
+        // 1. Настройки под новым именем (`profiles.toml` пока содержит оба).
+        self.repo.save(new, &data).map_err(chain)?;
+
+        // 2. Одобренные значения (политика, ящик, кэш, связки, отметки, права) —
+        //    перезапись без одобрения: состав одобрен под старым именем.
+        approved::copy_approvals(old, new).map_err(chain)?;
+
+        // 3. Секреты: копия под новым именем; старые удаляет `repo.remove` на шаге 5.
+        for kind in [
+            SecretKind::AppPassword,
+            SecretKind::OAuthRefreshToken,
+            SecretKind::OAuthClientSecret,
+            SecretKind::HeaderCacheKey,
+            SecretKind::MessageIdKey,
+        ] {
+            if let Some(value) = self.store.get(old, kind).map_err(text)? {
+                self.store.set(new, kind, &value).map_err(text)?;
+            }
+        }
+
+        // 4. Файлы: журнал и кэш заголовков (если есть).
+        let journal = self.repo.journal_path(old).map_err(chain)?;
+        if journal.exists() {
+            let target = self.repo.journal_path(new).map_err(chain)?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(text)?;
+            }
+            std::fs::rename(&journal, &target).map_err(text)?;
+        }
+        let cache = self.repo.cache_path(old).map_err(chain)?;
+        if cache.exists() {
+            let target = self.repo.cache_path(new).map_err(chain)?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(text)?;
+            }
+            std::fs::rename(&cache, &target).map_err(text)?;
+        }
+
+        // 5. Старый профиль: одобрения (уже пустые), секреты, файлы, запись в файле.
+        self.repo.remove(old, self.store.as_ref()).map_err(chain)?;
+
+        // 6. Регистрации в клиентах: та же команда, но с новым профилем. Записи,
+        //    которые нельзя обновить без потерь, перечисляются в ответе.
+        let clients = self.registrations();
+        let mut updated = 0usize;
+        let mut manual = Vec::new();
+        for entry in &clients.entries {
+            if entry.registration.serve.profile != old || !entry.registration.is_stdio_serve() {
+                continue;
+            }
+            let mut renamed = entry.registration.clone();
+            renamed.serve.profile = new.to_owned();
+            match self.repair_registration(&renamed) {
+                Ok(_) => updated += 1,
+                Err(err) => manual.push(format!("`{}`: {err}", entry.registration.name)),
+            }
+        }
+        let mut note = String::new();
+        if updated > 0 {
+            note.push_str(&format!("; {updated} registration(s) now run the new name"));
+        }
+        if !manual.is_empty() {
+            note.push_str(&format!("; change by hand: {}", manual.join("; ")));
+        }
+        Ok(note)
+    }
+
     fn save_group_policy(
         &self,
         profile: &str,
@@ -373,7 +461,7 @@ impl Backend for SystemBackend {
     }
 
     fn groups(&self) -> Result<Vec<GroupTab>, String> {
-        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let registry = crate::groups::open_default().map_err(chain)?;
         let manifest = registry.list().map_err(chain)?;
         // Группы из связок всех профилей: ссылаются на правила в хранилище, даже если
         // записи в манифесте нет (например, `default` создан старой версией).
@@ -404,7 +492,7 @@ impl Backend for SystemBackend {
     }
 
     fn add_group(&self, name: &str) -> Result<(), String> {
-        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let registry = crate::groups::open_default().map_err(chain)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|span| span.as_secs())
@@ -430,7 +518,7 @@ impl Backend for SystemBackend {
                 }
             }
         }
-        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let registry = crate::groups::open_default().map_err(chain)?;
         registry.forget(name).map_err(chain)?;
         let store = crate::groups::policy_store().map_err(chain)?;
         store.remove(name).map_err(text)
@@ -443,7 +531,7 @@ impl Backend for SystemBackend {
                 .map_err(text)?;
         let group_store = crate::groups::policy_store().map_err(text)?;
         let marks_store = approved::marks_store().map_err(text)?;
-        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let registry = crate::groups::open_default().map_err(chain)?;
         let presence = mcp_kit::approval::platform_presence();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -478,7 +566,7 @@ impl Backend for SystemBackend {
     }
 
     fn agents(&self, profile: &str) -> Result<Vec<AgentEntry>, String> {
-        let registry = crate::agents::AgentRegistry::open_default().map_err(chain)?;
+        let registry = crate::agents::open_default().map_err(chain)?;
         let store = crate::agents::forget_store().map_err(chain)?;
         crate::agents::entries(&registry, &store, profile).map_err(chain)
     }
@@ -492,7 +580,7 @@ impl Backend for SystemBackend {
         // Связанные группы попадают в манифест: они видны и переключаются на вкладке
         // Groups, даже если запись о них появилась раньше самой группы (`default`
         // прежних версий). Манифест — только имена, одобрения не нужно.
-        let registry = crate::groups::GroupRegistry::open_default().map_err(chain)?;
+        let registry = crate::groups::open_default().map_err(chain)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|span| span.as_secs())
@@ -504,7 +592,7 @@ impl Backend for SystemBackend {
     }
 
     fn forget_agent(&self, key: &str) -> Result<bool, String> {
-        crate::agents::AgentRegistry::open_default()
+        crate::agents::open_default()
             .and_then(|registry| registry.forget(key))
             .map_err(chain)
     }
